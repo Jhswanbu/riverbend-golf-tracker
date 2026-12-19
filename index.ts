@@ -1132,11 +1132,11 @@ function parseCorrection(text, round) {
   }
   m = t.match(/^(.+?)\s+hole\s*(\d{1,2})\s*(?:=|is|was)?\s*(\d{1,2})$/i);
   if (m) {
+    const match = matchName(m[1], allPlayers(round));
+    if (!match.player) return match.ambiguous?.length ? { error: `"${m[1]}" could be ${match.ambiguous.join(" or ")}` } : null;
     const hole = Number(m[2]), val = Number(m[3]);
     if (hole < 1 || hole > 18) return { error: `Hole ${hole} doesn't exist.` };
     if (val < 1 || val > 2 * PARS[hole - 1]) return { error: `${val} on hole ${hole} is over double par.` };
-    const match = matchName(m[1], allPlayers(round));
-    if (!match.player) return { error: match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}` : `"${m[1]}" isn't in today's setup` };
     return { player: match.player, hole, val };
   }
   return null;
