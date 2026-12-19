@@ -971,6 +971,10 @@ function parseCorrection(text, round) {
   if (m && matchName(m[1], allPlayers(round)).player) {
     return { error: `Is that ${m[1]}'s front or back nine? Reply "${m[1]} back ${m[2]}" or "${m[1]} front ${m[2]}".` };
   }
+  m = t.match(/^(.+?)\s+(\d{10,17}|\d{19,})$/);
+  if (m && matchName(m[1], allPlayers(round)).player) {
+    return { error: `That string has ${m[2].length} digits — I need 18 (one per hole), or 9 with "front"/"back".` };
+  }
   m = t.match(/^(.+?)\s+hole\s*(\d{1,2})\s*(?:=|is|was)?\s*(\d{1,2})$/i);
   if (m) {
     const hole = Number(m[2]), val = Number(m[3]);
