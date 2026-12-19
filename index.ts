@@ -1070,22 +1070,31 @@ function parseCorrection(text, round) {
   return null;
 }
 async function handleCorrection(text, deps) {
-  const c = parseCorrection(text, deps.round);
-  if (!c) return null;
-  if (c.error) return { replies: [c.error], round: null };
+  const lines = (text || "").split(/\n+/).map((s) => s.trim()).filter(Boolean);
+  const parsed = lines.map((l) => parseCorrection(l, deps.round));
+  if (!parsed.some(Boolean)) return null;
   const round = deps.round;
-  if (c.scores && !c.offset) round.scores[c.player.id] = c.scores.slice();
-  else if (c.scores) {
-    if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
-    c.scores.forEach((v, i) => { round.scores[c.player.id][c.offset + i] = v; });
-  } else {
-    if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
-    round.scores[c.player.id][c.hole - 1] = c.val;
+  const out = [];
+  let changed = false;
+  for (const c of parsed) {
+    if (!c) continue;
+    if (c.error) { out.push(c.error); continue; }
+    if (c.scores && !c.offset) round.scores[c.player.id] = c.scores.slice();
+    else if (c.scores) {
+      if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
+      c.scores.forEach((v, i) => { round.scores[c.player.id][c.offset + i] = v; });
+    } else {
+      if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
+      round.scores[c.player.id][c.hole - 1] = c.val;
+    }
+    changed = true;
+    const arr = round.scores[c.player.id];
+    const tot = arr.every((v) => v !== null) ? ` ${sum(arr.slice(0, 9))}/${sum(arr.slice(9))} = ${sum(arr)}` : "";
+    out.push(`${c.player.name} updated${tot}.`);
   }
-  await deps.saveRound(round);
-  const arr = round.scores[c.player.id];
-  const tot = arr.every((v) => v !== null) ? ` ${sum(arr.slice(0, 9))}/${sum(arr.slice(9))} = ${sum(arr)}` : "";
-  return { replies: [`${c.player.name} updated${tot}.\n${standingText(round)}`], round };
+  if (changed) await deps.saveRound(round);
+  if (changed) out.push(standingText(round));
+  return { replies: [out.join("\n")], round: changed ? round : null };
 }
 
 // ---------- audit questions (deterministic; ENGINE numbers only) ----------
