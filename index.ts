@@ -1338,7 +1338,7 @@ const HELP_TEXT = [
   '- "what does Keith owe" / "what does Keith collect"',
   '- "standings" or "settlement"',
   '- "what if Brad hole 5 was 5"',
-  '- or tag me (@AI Scorekeeper) and ask anything about the round',
+  '- or tag me (@AI) and ask anything about the round',
   'Corrections: "Keith 756464466765556636", "Sean back 455435656", or "Keith hole 5 = 6".',
 ].join("\n");
 
@@ -1346,6 +1346,7 @@ function stripAddress(text) {
   return (text || "").trim()
     .replace(/@\s*(?:ai\s+)?scorekeeper\b[:,]?\s*/gi, "")
     .replace(/@\s*bot\b[:,]?\s*/gi, "")
+    .replace(/@\s*ai\b[:,]?\s*/gi, "")
     .replace(/^(hey\s+)?(bot|scorekeeper|audit)\b[:,]?\s*/i, "")
     .trim();
 }
@@ -1372,7 +1373,8 @@ function isBotMentionText(s) {
 function hasBotMention(msg) {
   if (mentionTexts(msg).some(isBotMentionText)) return true;
   return /@\s*(?:ai\s+)?scorekeeper\b/i.test((msg && msg.text) || "") ||
-    /@\s*bot\b/i.test((msg && msg.text) || "");
+    /@\s*bot\b/i.test((msg && msg.text) || "") ||
+    /@\s*ai\b/i.test((msg && msg.text) || "");
 }
 function isAddressed(text, msg) {
   const t = (text || "").trim();
