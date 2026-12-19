@@ -732,18 +732,27 @@ function verifyScanRow(row, round, roster) {
   return { ok: true, player, scores, front, back, total: front + back, verifiedByTotals: ties.length > 0 };
 }
 
-// ---------- upgraded card reading: two halves + verification ----------
+// ---------- upgraded card reading: two region passes + verification ----------
 // The vision model call itself is injected (io), so merge/verify/fallback
 // logic is testable offline. io contract:
-//   prepare(imageUrl) -> {front, back, whole} image refs (data URLs), or
-//     throws/null when fetch/crop fails
-//   readHalf(ref, "front"|"back", targets) -> {rows} with 9 scores each
-//   readWhole(ref, targets) -> {rows} with 18 scores (the original pass)
-//   reread(ref, row, targets, discrepancyText) -> {rows} focused re-read
-// Flow: read front/back halves enlarged and merge; any failure falls back
-// to the original single whole-card pass on the GroupMe URL. Rows that
-// would be held (totals don't tie / unsure holes) get ONE focused re-read
-// (max 3 rows), accepted only if it now verifies exactly.
+//   probe(imageUrl) -> {bytes, width, height} cheap header sniff, or
+//     null/throws when unknown (optional)
+//   readHalf(ref, "front"|"back", targets, timeoutMs) -> {rows}, 9 scores
+//   readWhole(ref, targets, timeoutMs) -> {rows} with 18 scores
+//   reread(ref, row, targets, discrepancyText, timeoutMs) -> {rows}
+//   now() -> ms clock (optional, for the deadline budget)
+// NO local image processing: the Dec 19, 2026 two-pass crop version
+// (imagescript decode/crop/encode in the isolate) blew the Edge Runtime
+// CPU limit on a real GroupMe photo (546, "CPU Time exceeded") and the
+// isolate was killed before any fallback could run. Instead both region
+// passes send the whole GroupMe URL to the vision model with prompts to
+// read only their half — all image work happens on OpenAI's side, so
+// local CPU is just JSON handling. Guards: an oversized image (per the
+// cheap probe) skips straight to the single whole-card pass, and a total
+// deadline budget bounds halves -> fallback -> re-reads so the function
+// always replies instead of being killed. Rows that would be held
+// (totals don't tie / unsure holes) get ONE focused re-read (max 3
+// rows), accepted only if it now verifies exactly.
 const nineScores = (a) => Array.from({ length: 9 }, (_, i) => {
   const v = Array.isArray(a) ? a[i] : null;
   return typeof v === "number" ? v : null;
@@ -844,13 +853,14 @@ function narrowTargets(rows, round) {
 function rereadWorthy(v) {
   return !v.ok && !!v.player && (/holes add to/.test(v.reason || "") || /unsure on hole/.test(v.reason || ""));
 }
-async function verifyHeldRows(rows, round, roster, reread) {
+async function verifyHeldRows(rows, round, roster, reread, guard) {
   const targets = narrowTargets(rows, round);
   const out = (rows || []).slice();
   let budget = 3;
   for (let i = 0; i < out.length && budget > 0; i++) {
     const v = verifyScanRow(out[i], round, roster);
     if (!rereadWorthy(v)) continue;
+    if (guard && !guard()) break; // deadline: reply with held rows instead
     budget--;
     let again = null;
     try { again = await reread(out[i], targets, v.reason); } catch { again = null; }
@@ -864,29 +874,45 @@ async function verifyHeldRows(rows, round, roster, reread) {
   }
   return out;
 }
+// Oversized for two passes: OpenAI downscales anyway, so extra passes
+// only add timeout risk. Single whole-card pass instead.
+function isOversizedImage(probe) {
+  if (!probe) return false;
+  if (probe.bytes && probe.bytes > 12_000_000) return true;
+  if (probe.width && probe.height &&
+      (probe.width * probe.height > 50_000_000 || Math.max(probe.width, probe.height) > 9000)) return true;
+  return false;
+}
 async function scanCardFlow(imageUrl, round, roster, io) {
   const targets = allPlayers(round);
-  let rows = null, wholeRef = imageUrl;
-  try {
-    const prep = await io.prepare(imageUrl);
-    if (prep && prep.front && prep.back) {
-      wholeRef = prep.whole || imageUrl;
+  const now = io.now || Date.now;
+  const deadline = now() + (io.deadlineMs || 110_000);
+  const remaining = () => deadline - now();
+  let rows = null;
+  let oversized = false;
+  if (io.probe) {
+    try { oversized = isOversizedImage(await io.probe(imageUrl)); }
+    catch { oversized = false; } // unknown size is safe: no local decode
+  }
+  if (!oversized) {
+    try {
       const [front, back] = await Promise.all([
-        io.readHalf(prep.front, "front", targets),
-        io.readHalf(prep.back, "back", targets),
+        io.readHalf(imageUrl, "front", targets, Math.min(55_000, Math.max(10_000, remaining() - 45_000))),
+        io.readHalf(imageUrl, "back", targets, Math.min(55_000, Math.max(10_000, remaining() - 45_000))),
       ]);
       const merged = mergeHalfRows(front && front.rows, back && back.rows);
       if (merged.length) rows = merged;
-    }
-  } catch { rows = null; }
+    } catch { rows = null; }
+  }
   if (!rows) {
-    // Fallback: the original single whole-card pass, GroupMe URL as-is.
-    const whole = await io.readWhole(imageUrl, targets);
+    // Fallback (or oversized): the original single whole-card pass.
+    const whole = await io.readWhole(imageUrl, targets, Math.max(15_000, remaining() - 15_000));
     rows = (whole && whole.rows) || [];
-    wholeRef = imageUrl;
   }
   rows = await verifyHeldRows(rows, round, roster,
-    (row, narrowed, why) => io.reread(wholeRef, row, narrowed, why));
+    (row, narrowed, why) => io.reread(imageUrl, row, narrowed, why,
+      Math.min(45_000, Math.max(10_000, remaining() - 10_000))),
+    () => remaining() > 20_000);
   return { rows };
 }
 
@@ -1178,18 +1204,21 @@ async function postReply(groupId: string, text: string) {
 }
 
 // Card reading, upgraded Dec 19, 2026 (Jon: bot reads worse than a
-// careful manual read). Same model/prompt family as scan-scorecard, but:
-// fetch the GroupMe image server-side, read front/back halves enlarged
-// (cropped with overlap), merge, then give held rows one focused
-// verification re-read. Merge/verify/fallback logic lives in the BOT
-// CORE (scanCardFlow) with these calls injected; any fetch/crop failure
-// falls back to the original single whole-card pass on the GroupMe URL.
-// scan-scorecard itself requires a signed-in user, which a GroupMe
-// callback is not, so calls are replicated here against the same
-// OPENAI_API_KEY secret rather than weakening scan-scorecard's auth.
-async function visionJson(apiKey: string, prompt: string, imageRef: string) {
+// careful manual read). Same model/prompt family as scan-scorecard.
+// First version cropped front/back halves locally with imagescript and
+// blew the Edge CPU limit on a real photo (546) — removed same day.
+// Now: two region-focused passes on the whole GroupMe URL in parallel,
+// merge, then held rows get one focused verification re-read. No local
+// decode/crop/encode anywhere; a cheap header probe + deadline budget
+// in scanCardFlow guard the total time. Merge/verify/fallback logic
+// lives in the BOT CORE with these calls injected. scan-scorecard
+// itself requires a signed-in user, which a GroupMe callback is not,
+// so calls are replicated here against the same OPENAI_API_KEY secret
+// rather than weakening scan-scorecard's auth.
+async function visionJson(apiKey: string, prompt: string, imageRef: string, timeoutMs?: number) {
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
+    signal: AbortSignal.timeout(timeoutMs || 75_000),
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
       model: "gpt-5.4",
@@ -1214,56 +1243,81 @@ function wholeCardPrompt(targets: any[]) {
 function halfCardPrompt(targets: any[], half: string) {
   if (half === "front") {
     return cardDesc(targets) +
-      "This image is an enlarged crop of the LEFT part of the card. Read ONLY the FRONT 9: holes 1-9, plus the handwritten OUT total after hole 9 if visible. Ignore any back-9 columns that appear at the right edge. For each player return the 9 gross scores for holes 1-9 and 'out' = the written OUT total exactly as written. CHECK YOUR WORK before answering: for every player, your 9 scores should add up to the written OUT; if they do not, look at that row again and fix the digits (but never change the written OUT). Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written>\", \"scores\": [<9 numbers, holes 1-9; null for any hole you cannot read>], \"out\": <number or null>, \"unsure\": [<hole numbers 1-9 you are not confident about>]}]}. Include one row per handwritten player row you can see, in top-to-bottom order, even if the name is not in the roster.";
+      "This is a photo of the whole card. Focus ONLY on the LEFT block and read the FRONT 9: holes 1-9, plus the handwritten OUT total after hole 9 if visible. Ignore the back-9 columns in the right block completely. For each player return the 9 gross scores for holes 1-9 and 'out' = the written OUT total exactly as written. CHECK YOUR WORK before answering: for every player, your 9 scores should add up to the written OUT; if they do not, look at that row again and fix the digits (but never change the written OUT). Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written>\", \"scores\": [<9 numbers, holes 1-9; null for any hole you cannot read>], \"out\": <number or null>, \"unsure\": [<hole numbers 1-9 you are not confident about>]}]}. Include one row per handwritten player row you can see, in top-to-bottom order, even if the name is not in the roster.";
   }
   return cardDesc(targets) +
-    "This image is an enlarged crop of the RIGHT part of the card. Read ONLY the BACK 9: holes 10-18, plus the handwritten IN and TOT totals after hole 18 if visible. Ignore any front-9 columns at the left edge; player names may be partly cut off - match rows by the visible name fragment and top-to-bottom order. For each player return the 9 gross scores for holes 10-18, 'in' = the written IN total and 'tot' = the written TOT total, exactly as written. CHECK YOUR WORK before answering: for every player, your 9 scores should add up to the written IN; if they do not, look at that row again and fix the digits (but never change the written totals). Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written or fragment>\", \"scores\": [<9 numbers, holes 10-18; null for any hole you cannot read>], \"in\": <number or null>, \"tot\": <number or null>, \"unsure\": [<hole numbers 10-18 you are not confident about>]}]}. Include one row per handwritten player row you can see, in top-to-bottom order, even if the name is not in the roster.";
+    "This is a photo of the whole card. Focus ONLY on the RIGHT block and read the BACK 9: holes 10-18, plus the handwritten IN and TOT totals after hole 18 if visible. Ignore the front-9 hole columns in the left block completely, but DO use the player names at the far left to identify each row, and keep top-to-bottom order. For each player return the 9 gross scores for holes 10-18, 'in' = the written IN total and 'tot' = the written TOT total, exactly as written. CHECK YOUR WORK before answering: for every player, your 9 scores should add up to the written IN; if they do not, look at that row again and fix the digits (but never change the written totals). Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written>\", \"scores\": [<9 numbers, holes 10-18; null for any hole you cannot read>], \"in\": <number or null>, \"tot\": <number or null>, \"unsure\": [<hole numbers 10-18 you are not confident about>]}]}. Include one row per handwritten player row you can see, in top-to-bottom order, even if the name is not in the roster.";
 }
 function rereadPrompt(targets: any[], row: any, why: string) {
   return cardDesc(targets) +
     `Focus on ONE player's row: "${row.name}". A first read of that row was rejected: ${why} Re-read that row's 18 hole scores digit by digit, very carefully - handwritten 6 can look like 4, 9 like 4, 5 like 3. The written OUT/IN/TOT totals are the check: your front-9 scores must add to the written OUT and your back-9 scores to the written IN. If they still do not add up, return your best honest read anyway and mark the doubtful holes unsure - do not force digits to fit. Return ONLY a JSON object, no other text: {"rows":[{"playerId": <roster id if you can match the name, else null>, "name": "<name as written>", "scores": [<18 numbers, front 9 then back 9; null for any hole you cannot read>], "out": <number or null>, "in": <number or null>, "tot": <number or null>, "unsure": [<hole numbers 1-18 you are not confident about>]}]} with exactly one row, for ${row.name} only.`;
 }
-function bytesToDataUrl(bytes: Uint8Array, mime: string) {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+// Cheap image sniff: one range request for the first 64KB, parse only
+// header bytes (PNG IHDR / JPEG SOF / WebP VP8X) + total size from
+// Content-Range. No decode, negligible CPU. Any failure returns null
+// (unknown size proceeds — safe, since nothing is decoded locally).
+function parseImageHeader(b: Uint8Array) {
+  const u32be = (o: number) => (b[o] * 16777216 + b[o + 1] * 65536 + b[o + 2] * 256 + b[o + 3]) >>> 0;
+  const u16be = (o: number) => b[o] * 256 + b[o + 1];
+  const u24le = (o: number) => b[o] + b[o + 1] * 256 + b[o + 2] * 65536;
+  if (b.length > 24 && b[0] === 0x89 && b[1] === 0x50) { // PNG
+    return { width: u32be(16), height: u32be(20) };
   }
-  return `data:${mime};base64,${btoa(bin)}`;
+  if (b.length > 30 && b[0] === 0x52 && b[8] === 0x57 && b[12] === 0x56 && b[15] === 0x58) { // WebP VP8X
+    return { width: u24le(24) + 1, height: u24le(27) + 1 };
+  }
+  if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8) { // JPEG: walk segments to SOF
+    let o = 2;
+    while (o + 9 < b.length) {
+      if (b[o] !== 0xff) break;
+      const marker = b[o + 1];
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { height: u16be(o + 5), width: u16be(o + 7) };
+      }
+      o += 2 + u16be(o + 2);
+    }
+  }
+  return null;
 }
-// Fetch the GroupMe image and crop front/back halves with overlap.
-// Dynamic import keeps the image library off the cold path for every
-// other message type; any failure throws and scanCardFlow falls back
-// to the original URL pass.
-async function prepareCardImage(imageUrl: string) {
-  const res = await fetch(imageUrl);
-  if (!res.ok) throw new Error(`image fetch ${res.status}`);
-  const mime = (res.headers.get("content-type") || "image/jpeg").split(";")[0];
-  if (!/^image\/(jpeg|png|webp)$/.test(mime)) throw new Error(`unsupported image type ${mime}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (!bytes.length || bytes.length > 15_000_000) throw new Error("image size out of range");
-  const { Image } = await import("jsr:@matmen/imagescript@1");
-  const img = await Image.decode(bytes);
-  const w = img.width, h = img.height;
-  if (!w || !h) throw new Error("image decode gave no size");
-  const cropDataUrl = async (x0: number, x1: number) => {
-    const x = Math.floor(w * x0), cw = Math.ceil(w * (x1 - x0));
-    const part = img.clone().crop(x, 0, Math.min(cw, w - x), h);
-    const out = typeof part.encodeJPEG === "function" ? await part.encodeJPEG(88) : await part.encode();
-    return bytesToDataUrl(new Uint8Array(out), "image/jpeg");
-  };
-  // Front: names + holes 1-9 + OUT. Back: overlap into the front block
-  // so hole 10 is never clipped, through IN/TOT.
-  const [front, back] = [await cropDataUrl(0, 0.60), await cropDataUrl(0.42, 1)];
-  return { front, back, whole: bytesToDataUrl(bytes, mime) };
+async function probeCardImage(imageUrl: string) {
+  const res = await fetch(imageUrl, {
+    headers: { Range: "bytes=0-65535" },
+    signal: AbortSignal.timeout(4_000),
+  });
+  if (!res.ok && res.status !== 206) throw new Error(`image probe ${res.status}`);
+  let bytes: number | null = null;
+  const range = res.headers.get("content-range");
+  if (range && range.includes("/")) bytes = Number(range.split("/")[1]) || null;
+  if (!bytes) bytes = Number(res.headers.get("content-length")) || null;
+  // Stream-cap at 64KB in case the server ignores the Range header.
+  const chunks: Uint8Array[] = [];
+  let got = 0;
+  const reader = res.body?.getReader();
+  if (reader) {
+    while (got < 65536) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value); got += value.length;
+    }
+    await reader.cancel().catch(() => {});
+  }
+  const head = new Uint8Array(Math.min(got, 65536));
+  let off = 0;
+  for (const c of chunks) { head.set(c.subarray(0, head.length - off), off); off += c.length; if (off >= head.length) break; }
+  const dims = parseImageHeader(head);
+  return { bytes, width: dims?.width ?? null, height: dims?.height ?? null };
 }
 async function scanCard(imageUrl: string, round: any, roster?: any) {
   const apiKey = Deno.env.get("OPENAI_API_KEY") ?? Deno.env.get("OpenAI Scorecard Scanning");
   if (!apiKey) throw new Error("scanning secret missing on server");
   return scanCardFlow(imageUrl, round, roster || [], {
-    prepare: prepareCardImage,
-    readHalf: (ref: string, half: string, targets: any[]) => visionJson(apiKey, halfCardPrompt(targets, half), ref),
-    readWhole: (ref: string, targets: any[]) => visionJson(apiKey, wholeCardPrompt(targets), ref),
-    reread: (ref: string, row: any, targets: any[], why: string) => visionJson(apiKey, rereadPrompt(targets, row, why), ref),
+    probe: probeCardImage,
+    readHalf: (ref: string, half: string, targets: any[], timeoutMs: number) =>
+      visionJson(apiKey, halfCardPrompt(targets, half), ref, timeoutMs),
+    readWhole: (ref: string, targets: any[], timeoutMs: number) =>
+      visionJson(apiKey, wholeCardPrompt(targets), ref, timeoutMs),
+    reread: (ref: string, row: any, targets: any[], why: string, timeoutMs: number) =>
+      visionJson(apiKey, rereadPrompt(targets, row, why), ref, timeoutMs),
   });
 }
 
