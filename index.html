@@ -85,7 +85,28 @@ const defaultPlayers = () => DEFAULT_NAMES.map((name, i) => ({ id: i + 1, name, 
 
 const initials = (n) => n.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase();
 
-const describe = (players) => `Best ${players.map(p => p + 1).join(' & ')} ball${players.length > 1 ? 's' : ''}`;
+/* Settlement math: ported verbatim from the scorekeeper app
+   (scorekeeper/index.html ENGINE block, 2026-12-19) so the real-time
+   tracker settles identically: ball bets field from the scores present
+   (a blank drops out; an unfieldable bet is a tie), odd-player trim on
+   complete holes only, Team Par or Better is ONE aggregate bet, Nassau
+   two-down presses, birdie min(under,3), All Balls, pot-split money.
+   The App component binds it to live state via createEngine below. */
+/* === ENGINE BEGIN ===
+   The settlement engine, originally copied from the tracker app
+   (index.html): describe, generateBetConfiguration, sanitizeConfig, sc,
+   holeComplete, getHoleWinner, settle, tally, calcMoney — plus
+   auditTrail (scorekeeper only). Plumbing: the app reads the component
+   state variables teams / scores / settings / COURSE directly; here
+   createEngine(pars, teams, scores, settings) binds those same names
+   in a closure, with COURSE rebuilt from the round's (editable) par
+   row. DIVERGED from the app 2026-11-20 at Jon's direction, to match
+   the workbook: Team Par or Better is the aggregate all-balls rule,
+   ball bets field from the scores present (a blank voids only the
+   Par or Better bet, and only for the team with the blank), and
+   auditTrail replays the press walk for the Audit view.
+   The offline test harness extracts this block and runs it under node. */
+var describe = (players) => `Best ${players.map(p => p + 1).join(' & ')} ball${players.length > 1 ? 's' : ''}`;
 
 // Default split: e.g. 4 per team, 2 bets -> bet 1 = balls 1&2, bet 2 = balls 3&4
 function generateBetConfiguration(numBets, N) {
@@ -107,6 +128,190 @@ function sanitizeConfig(config, N, numBets) {
   if (!cfg.length) return generateBetConfiguration(numBets, N);
   return cfg.map((b, i) => ({ betNumber: i + 1, players: b.players, description: describe(b.players) }));
 }
+
+function createEngine(pars, teams, scores, settings) {
+  const COURSE = { holes: pars.map((par, i) => ({ hole: i + 1, par })) };
+  const allTeamPlayers = [...teams.team1, ...teams.team2];
+
+  const sc = (pid, i) => (scores[pid] ? scores[pid][i] : null);
+
+  // holeComplete marks a fully-entered hole; getHoleWinner uses it for
+  // the odd-player trim. (Team Par or Better checks each team's own
+  // completeness separately, inside settle.)
+  const holeComplete = (i) => allTeamPlayers.length > 0 && allTeamPlayers.every(p => sc(p.id, i) !== null);
+
+  // Ball bets follow the workbook (Jon's call, 2026-11-20): a bet scores
+  // on a hole whenever both teams can field that bet's balls from the
+  // scores present — a blank score drops out instead of voiding the
+  // hole. A bet a team cannot field (too few scores in) is void on that
+  // hole and reported as a tie, so it moves no press. On a complete
+  // hole this is exactly the old behavior, odd-player trim included.
+  const getHoleWinner = (hole) => {
+    const i = hole - 1;
+    let t1 = teams.team1.map(p => sc(p.id, i)).filter(s => s !== null).sort((a, b) => a - b);
+    let t2 = teams.team2.map(p => sc(p.id, i)).filter(s => s !== null).sort((a, b) => a - b);
+    if (!t1.length || !t2.length) return null;
+    if (holeComplete(i) && teams.hasOddPlayers) {
+      if (teams.teamWithExtra === 'team1' && t1.length > t2.length) t1 = t1.slice(0, -1);
+      else if (teams.teamWithExtra === 'team2' && t2.length > t1.length) t2 = t2.slice(0, -1);
+    }
+    return settings.betConfiguration.map((bc, betIndex) => {
+      const a = bc.players.filter(p => p < t1.length).map(p => t1[p]);
+      const b = bc.players.filter(p => p < t2.length).map(p => t2[p]);
+      if (a.length < bc.players.length || b.length < bc.players.length) return { betIndex, winner: 'tie' };
+      const ta = a.reduce((x, y) => x + y, 0), tb = b.reduce((x, y) => x + y, 0);
+      return { betIndex, winner: ta < tb ? 'team1' : tb < ta ? 'team2' : 'tie' };
+    });
+  };
+
+  // Settle everything through a hole. Returns bets won per category and the dollars each
+  // player on a team wins/loses (identical for everyone on the same team, whatever their tee time).
+  const settle = (throughHole = 18) => {
+    const amt = settings.betAmount;
+    const ball = settings.betConfiguration.map(b => ({ key: 'ball', label: `Bet ${b.betNumber}: ${b.description}`, t1: 0, t2: 0 }));
+    const bonus = { key: 'birdie', label: 'Birdie bonus', t1: 0, t2: 0 };
+    const par = { key: 'par', label: 'Team Par or Better', t1: 0, t2: 0 };
+    const allb = { key: 'allballs', label: 'All balls', t1: 0, t2: 0 };
+    const side = { team1: 't1', team2: 't2' };
+    // Bet structure (Jon's rule, 2026-10-30): Nassau with automatic two-down
+    // presses, scored separately on each nine. Each ball bet starts a nine as one
+    // running bet; holes won/lost move its differential and ties change nothing.
+    // Whenever a bet newly reaches two down (either side), a press bet starts on
+    // the next hole and runs alongside it to the end of the nine. At the end of a
+    // nine, every running bet goes to whichever team is up in it; a level bet is a
+    // push. Mid-nine standings show the bets as they currently stand.
+    const openBets = settings.betConfiguration.map(() => [0]);
+    const awardOpenBets = () => { openBets.forEach((bets, bi) => { bets.forEach(d => { if (d > 0) ball[bi].t1++; else if (d < 0) ball[bi].t2++; }); }); };
+    for (let hole = 1; hole <= throughHole; hole++) {
+      const i = hole - 1, hp = COURSE.holes[i].par;
+      if (hole === 10) { awardOpenBets(); openBets.forEach((bets, bi) => { openBets[bi] = [0]; }); }
+      (getHoleWinner(hole) || []).forEach(x => {
+        const delta = x.winner === 'team1' ? 1 : x.winner === 'team2' ? -1 : 0;
+        if (delta === 0) return;
+        const bets = openBets[x.betIndex];
+        let presses = 0;
+        for (let k = 0; k < bets.length; k++) {
+          const prev = bets[k];
+          bets[k] = prev + delta;
+          if (Math.abs(bets[k]) === 2 && Math.abs(prev) < 2) presses++;
+        }
+        for (let k = 0; k < presses; k++) bets.push(0);
+      });
+      ['team1', 'team2'].forEach(t => {
+        if (settings.birdieBonus) teams[t].forEach(p => { const s = sc(p.id, i); if (s !== null) { const u = hp - s; if (u >= 1) bonus[side[t]] += Math.min(u, 3); } });
+        if (settings.parOrBetterBonus) {
+          // Jon's rule (2026-11-19, matching the workbook's Team Par or
+          // Better): ONE extra bet for the team when the sum of ALL its
+          // players' scores on the hole is at or under par times the
+          // number of players on the team. Every ball counts, not just
+          // the balls carrying bets. This is the ONLY award a blank
+          // score can void (Jon, 2026-11-20): the team's own card must
+          // be complete — a blank anywhere on the OTHER team does not
+          // cost this team its bonus, exactly as on the workbook's
+          // per-team cards.
+          const mine = teams[t].map(p => sc(p.id, i));
+          if (mine.length > 0 && mine.every(s => s !== null) && mine.reduce((x, y) => x + y, 0) <= hp * mine.length) par[side[t]] += 1;
+        }
+      });
+    }
+    awardOpenBets();
+    if (settings.allBalls) {
+      [settings.allBallsFront, settings.allBallsBack].forEach(h => {
+        if (!h || throughHole < h) return;
+        const a = teams.team1.map(p => sc(p.id, h - 1)).filter(s => s !== null);
+        const b = teams.team2.map(p => sc(p.id, h - 1)).filter(s => s !== null);
+        if (a.length === teams.team1.length && b.length === teams.team2.length) {
+          const ta = a.reduce((x, y) => x + y, 0), tb = b.reduce((x, y) => x + y, 0);
+          if (ta < tb) allb.t1++; else if (tb < ta) allb.t2++;
+        }
+      });
+    }
+    const rows = [...ball, ...(settings.birdieBonus ? [bonus] : []), ...(settings.parOrBetterBonus ? [par] : []), ...(settings.allBalls ? [allb] : [])]
+      .map(r => ({ ...r, net: r.t1 - r.t2 }));
+    const t1Bets = rows.reduce((a, r) => a + r.t1, 0), t2Bets = rows.reduce((a, r) => a + r.t2, 0);
+    const totalNet = t1Bets - t2Bets;
+    const n1 = teams.team1.length, n2 = teams.team2.length;
+    // The losing side pays `amt` per net bet each; the winning side splits the pot evenly among its players.
+    const f1 = totalNet > 0 && n1 ? amt * n2 / n1 : amt;
+    const f2 = totalNet < 0 && n2 ? amt * n1 / n2 : amt;
+    const r2 = (v) => Math.round(v * 100) / 100;
+    rows.forEach(r => { r.team1Amt = r2(r.net * f1); r.team2Amt = r2(-r.net * f2); });
+    const team1Amt = r2(totalNet * f1), team2Amt = r2(-totalNet * f2);
+    const moneyMap = {};
+    teams.team1.forEach(p => { moneyMap[p.id] = team1Amt; });
+    teams.team2.forEach(p => { moneyMap[p.id] = team2Amt; });
+    return { rows, t1Bets, t2Bets, totalNet, team1Amt, team2Amt, betAmount: amt, money: moneyMap };
+  };
+  // Bet-by-bet audit trail (scorekeeper only, 2026-11-20 — the online
+  // version of the workbook's Audit tab): replay the same press walk
+  // settle() runs and record, for every bet and hole, the two ball
+  // sums, who won the hole, the original bet's running status, how
+  // many presses are running, and the running tally of bets won in
+  // that nine. A bet a team cannot field on a hole is void there
+  // (an all-null row), exactly as the workbook's Audit tab shows it.
+  const auditTrail = () => {
+    const openBets = settings.betConfiguration.map(() => [0]);
+    const betsOut = settings.betConfiguration.map((bc) => ({ betNumber: bc.betNumber, description: bc.description, holes: [], total: { t1: 0, t2: 0 } }));
+    const counts = (bets) => ({ t1: bets.filter(d => d > 0).length, t2: bets.filter(d => d < 0).length });
+    let frontFinal = null;
+    for (let hole = 1; hole <= 18; hole++) {
+      const i = hole - 1, hp = COURSE.holes[i].par;
+      if (hole === 10) { frontFinal = openBets.map(counts); openBets.forEach((bets, bi) => { openBets[bi] = [0]; }); }
+      const winners = getHoleWinner(hole) || [];
+      const spawned = settings.betConfiguration.map(() => 0);
+      winners.forEach(x => {
+        const delta = x.winner === 'team1' ? 1 : x.winner === 'team2' ? -1 : 0;
+        if (delta === 0) return;
+        const bets = openBets[x.betIndex];
+        let presses = 0;
+        for (let k = 0; k < bets.length; k++) {
+          const prev = bets[k];
+          bets[k] = prev + delta;
+          if (Math.abs(bets[k]) === 2 && Math.abs(prev) < 2) presses++;
+        }
+        for (let k = 0; k < presses; k++) bets.push(0);
+        spawned[x.betIndex] = presses;
+      });
+      // Display sums, fielded exactly as getHoleWinner fields them.
+      let s1 = teams.team1.map(p => sc(p.id, i)).filter(s => s !== null).sort((a, b) => a - b);
+      let s2 = teams.team2.map(p => sc(p.id, i)).filter(s => s !== null).sort((a, b) => a - b);
+      if (holeComplete(i) && teams.hasOddPlayers) {
+        if (teams.teamWithExtra === 'team1' && s1.length > s2.length) s1 = s1.slice(0, -1);
+        else if (teams.teamWithExtra === 'team2' && s2.length > s1.length) s2 = s2.slice(0, -1);
+      }
+      settings.betConfiguration.forEach((bc, bi) => {
+        const a = bc.players.filter(p => p < s1.length).map(p => s1[p]);
+        const b = bc.players.filter(p => p < s2.length).map(p => s2[p]);
+        if (a.length < bc.players.length || b.length < bc.players.length) {
+          betsOut[bi].holes.push({ hole: hole, par: hp, t1: null, t2: null, winner: 'void', orig: null, presses: null, tally: null });
+          return;
+        }
+        const w = winners.find(x => x.betIndex === bi);
+        const c = counts(openBets[bi]);
+        betsOut[bi].holes.push({
+          hole: hole, par: hp,
+          t1: a.reduce((x, y) => x + y, 0), t2: b.reduce((x, y) => x + y, 0),
+          winner: w ? w.winner : 'tie',
+          orig: openBets[bi][0],
+          // Presses RUNNING on this hole, the workbook Audit tab's
+          // count: a press spawned by this hole starts play on the
+          // NEXT hole, so it is not counted yet. (A just-spawned
+          // press sits at 0, so the tally needs no such adjustment.)
+          presses: openBets[bi].length - 1 - spawned[bi],
+          tally: [c.t1, c.t2]
+        });
+      });
+    }
+    const backFinal = openBets.map(counts);
+    betsOut.forEach((bo, bi) => { bo.total = { t1: (frontFinal ? frontFinal[bi].t1 : 0) + backFinal[bi].t1, t2: (frontFinal ? frontFinal[bi].t2 : 0) + backFinal[bi].t2 }; });
+    return { bets: betsOut };
+  };
+  const tally = (h) => { const r = settle(h); return { team1: r.t1Bets, team2: r.t2Bets }; };
+  const calcMoney = (h = 18) => settle(h).money;
+
+  return { getHoleWinner: getHoleWinner, settle: settle, tally: tally, calcMoney: calcMoney, sc: sc, holeComplete: holeComplete, auditTrail: auditTrail };
+}
+/* === ENGINE END === */
 
 /* ---------- setup-text import ---------- */
 const SETUP_TEE = { w: 'White', b: 'Blue', c: 'Combo', r: 'Red' };
@@ -886,102 +1091,42 @@ function App() {
     else setScore(pid, hole, Math.max(1, Math.min(20, cur + delta)));
   };
 
-  const sc = (pid, i) => (scores[pid] ? scores[pid][i] : null);
-
-  // A hole counts toward the ball bets only once EVERY player on both teams has a score,
-  // so results never depend on which tee time happens to finish first.
-  const holeComplete = (i) => allTeamPlayers.length > 0 && allTeamPlayers.every(p => sc(p.id, i) !== null);
-
-  const getHoleWinner = (hole) => {
-    const i = hole - 1;
-    if (!holeComplete(i)) return null;
-    let t1 = teams.team1.map(p => sc(p.id, i)).sort((a, b) => a - b);
-    let t2 = teams.team2.map(p => sc(p.id, i)).sort((a, b) => a - b);
-    if (teams.hasOddPlayers) {
-      if (teams.teamWithExtra === 'team1' && t1.length > t2.length) t1 = t1.slice(0, -1);
-      else if (teams.teamWithExtra === 'team2' && t2.length > t1.length) t2 = t2.slice(0, -1);
-    }
-    if (!t1.length || !t2.length) return null;
-    return settings.betConfiguration.map((bc, betIndex) => {
-      const a = bc.players.filter(p => p < t1.length).map(p => t1[p]);
-      const b = bc.players.filter(p => p < t2.length).map(p => t2[p]);
-      if (!a.length || !b.length) return { betIndex, winner: 'tie' };
-      const ta = a.reduce((x, y) => x + y, 0), tb = b.reduce((x, y) => x + y, 0);
-      return { betIndex, winner: ta < tb ? 'team1' : tb < ta ? 'team2' : 'tie' };
-    });
+  /* Settlement engine: the scorekeeper ENGINE block above, bound to this
+     component's live state. Settings are normalized defensively (a saved
+     round's settings may carry the submit endpoint's betConfig/allBallsHoles
+     shape instead of betConfiguration/allBallsFront+Back), and the odd-player
+     flags are recomputed from the actual team sizes, exactly as the
+     scorekeeper's buildTeams derives them. */
+  const engineSettings = (() => {
+    const s = settings || {};
+    let cfg = Array.isArray(s.betConfiguration) ? s.betConfiguration : null;
+    if (!cfg && Array.isArray(s.betConfig)) cfg = s.betConfig.map(pl => ({ players: (pl || []).map(n => n - 1) }));
+    cfg = (cfg || []).map((b, i) => ({ betNumber: b.betNumber || i + 1, players: b.players || [], description: b.description || describe(b.players || []) }));
+    const holes = Array.isArray(s.allBallsHoles) ? s.allBallsHoles : [];
+    return {
+      betAmount: Number(s.betAmount) || 0,
+      betConfiguration: cfg,
+      birdieBonus: !!s.birdieBonus,
+      parOrBetterBonus: !!s.parOrBetterBonus,
+      allBalls: !!s.allBalls,
+      allBallsFront: s.allBallsFront != null ? s.allBallsFront : holes[0],
+      allBallsBack: s.allBallsBack != null ? s.allBallsBack : holes[1]
+    };
+  })();
+  const engineTeams = {
+    team1: teams.team1, team2: teams.team2,
+    hasOddPlayers: teams.team1.length !== teams.team2.length,
+    teamWithExtra: teams.team1.length === teams.team2.length ? null : (teams.team1.length > teams.team2.length ? 'team1' : 'team2')
   };
-
-  // Settle everything through a hole. Returns bets won per category and the dollars each
-  // player on a team wins/loses (identical for everyone on the same team, whatever their tee time).
-  const settle = (throughHole = 18) => {
-    const amt = settings.betAmount;
-    const ball = settings.betConfiguration.map(b => ({ key: 'ball', label: `Bet ${b.betNumber}: ${b.description}`, t1: 0, t2: 0 }));
-    const bonus = { key: 'birdie', label: 'Birdie bonus', t1: 0, t2: 0 };
-    const par = { key: 'par', label: 'Par or better', t1: 0, t2: 0 };
-    const allb = { key: 'allballs', label: 'All balls', t1: 0, t2: 0 };
-    const side = { team1: 't1', team2: 't2' };
-    // Bet structure (Jon's rule, 2026-10-30): Nassau with automatic two-down
-    // presses, scored separately on each nine. Each ball bet starts a nine as one
-    // running bet; holes won/lost move its differential and ties change nothing.
-    // Whenever a bet newly reaches two down (either side), a press bet starts on
-    // the next hole and runs alongside it to the end of the nine. At the end of a
-    // nine, every running bet goes to whichever team is up in it; a level bet is a
-    // push. Mid-nine standings show the bets as they currently stand.
-    const openBets = settings.betConfiguration.map(() => [0]);
-    const awardOpenBets = () => { openBets.forEach((bets, bi) => { bets.forEach(d => { if (d > 0) ball[bi].t1++; else if (d < 0) ball[bi].t2++; }); }); };
-    for (let hole = 1; hole <= throughHole; hole++) {
-      const i = hole - 1, hp = COURSE.holes[i].par;
-      if (hole === 10) { awardOpenBets(); openBets.forEach((bets, bi) => { openBets[bi] = [0]; }); }
-      (getHoleWinner(hole) || []).forEach(x => {
-        const delta = x.winner === 'team1' ? 1 : x.winner === 'team2' ? -1 : 0;
-        if (delta === 0) return;
-        const bets = openBets[x.betIndex];
-        let presses = 0;
-        for (let k = 0; k < bets.length; k++) {
-          const prev = bets[k];
-          bets[k] = prev + delta;
-          if (Math.abs(bets[k]) === 2 && Math.abs(prev) < 2) presses++;
-        }
-        for (let k = 0; k < presses; k++) bets.push(0);
-      });
-      ['team1', 'team2'].forEach(t => {
-        if (settings.birdieBonus) teams[t].forEach(p => { const s = sc(p.id, i); if (s !== null) { const u = hp - s; if (u >= 1) bonus[side[t]] += Math.min(u, 3); } });
-        if (settings.parOrBetterBonus) {
-          const hs = teams[t].map(p => sc(p.id, i)).filter(s => s !== null);
-          if (hs.length === teams[t].length && hs.length > 0 && hs.reduce((a, b) => a + b, 0) <= hp * teams[t].length) par[side[t]] += teams[t].length;
-        }
-      });
-    }
-    awardOpenBets();
-    if (settings.allBalls) {
-      [settings.allBallsFront, settings.allBallsBack].forEach(h => {
-        if (!h || throughHole < h) return;
-        const a = teams.team1.map(p => sc(p.id, h - 1)).filter(s => s !== null);
-        const b = teams.team2.map(p => sc(p.id, h - 1)).filter(s => s !== null);
-        if (a.length === teams.team1.length && b.length === teams.team2.length) {
-          const ta = a.reduce((x, y) => x + y, 0), tb = b.reduce((x, y) => x + y, 0);
-          if (ta < tb) allb.t1++; else if (tb < ta) allb.t2++;
-        }
-      });
-    }
-    const rows = [...ball, ...(settings.birdieBonus ? [bonus] : []), ...(settings.parOrBetterBonus ? [par] : []), ...(settings.allBalls ? [allb] : [])]
-      .map(r => ({ ...r, net: r.t1 - r.t2 }));
-    const t1Bets = rows.reduce((a, r) => a + r.t1, 0), t2Bets = rows.reduce((a, r) => a + r.t2, 0);
-    const totalNet = t1Bets - t2Bets;
-    const n1 = teams.team1.length, n2 = teams.team2.length;
-    // The losing side pays `amt` per net bet each; the winning side splits the pot evenly among its players.
-    const f1 = totalNet > 0 && n1 ? amt * n2 / n1 : amt;
-    const f2 = totalNet < 0 && n2 ? amt * n1 / n2 : amt;
-    const r2 = (v) => Math.round(v * 100) / 100;
-    rows.forEach(r => { r.team1Amt = r2(r.net * f1); r.team2Amt = r2(-r.net * f2); });
-    const team1Amt = r2(totalNet * f1), team2Amt = r2(-totalNet * f2);
-    const moneyMap = {};
-    teams.team1.forEach(p => { moneyMap[p.id] = team1Amt; });
-    teams.team2.forEach(p => { moneyMap[p.id] = team2Amt; });
-    return { rows, t1Bets, t2Bets, totalNet, team1Amt, team2Amt, betAmount: amt, money: moneyMap };
-  };
-  const tally = (h) => { const r = settle(h); return { team1: r.t1Bets, team2: r.t2Bets }; };
-  const calcMoney = (h = 18) => settle(h).money;
+  const enginePars = (settings && Array.isArray(settings.pars) && settings.pars.length === 18) ? settings.pars : COURSE.holes.map(h => h.par);
+  const engine = createEngine(enginePars, engineTeams, scores, engineSettings);
+  const sc = engine.sc;
+  const holeComplete = engine.holeComplete;
+  const getHoleWinner = engine.getHoleWinner;
+  const settle = engine.settle;
+  const tally = engine.tally;
+  const calcMoney = engine.calcMoney;
+  const auditTrail = engine.auditTrail;
 
   const finalizeGame = () => {
     if (isGuest) return;
@@ -1289,7 +1434,7 @@ function App() {
           {betEditor(Math.floor(selected.length / 2))}
           <div className="divide-y mt-2">
             <Toggle checked={settings.birdieBonus} onChange={v => setSettings({ ...settings, birdieBonus: v })} title="Birdie bonus" sub="Birdie = 1 bet, Eagle = 2, Double eagle = 3" />
-            <Toggle checked={settings.parOrBetterBonus} onChange={v => setSettings({ ...settings, parOrBetterBonus: v })} title="Par or better bonus" sub="Team combined score at or below par" />
+            <Toggle checked={settings.parOrBetterBonus} onChange={v => setSettings({ ...settings, parOrBetterBonus: v })} title="Par or better bonus" sub="One bet when the team's combined score is at or below par (every score in)" />
             <Toggle checked={settings.allBalls} onChange={v => setSettings({ ...settings, allBalls: v })} title="All balls bet" sub="All scores combined on the chosen holes" />
           </div>
           {settings.allBalls && (
@@ -1339,7 +1484,7 @@ function App() {
         <TeamCol id="team1" label="Team 1" color="blue" />
         <TeamCol id="team2" label="Team 2" color="green" />
       </div>
-      {teams.hasOddPlayers && <div className="text-xs bg-amber-50 text-amber-800 rounded-lg p-2.5">Uneven teams — the larger team's worst ball on each hole is dropped.</div>}
+      {teams.team1.length !== teams.team2.length && <div className="text-xs bg-amber-50 text-amber-800 rounded-lg p-2.5">Uneven teams — on holes where every score is in, the larger team's worst ball is dropped; the pot splits evenly among the winners.</div>}
       <div>
         {betEditor(Math.min(teams.team1.length, teams.team2.length))}
         <div className="mt-2 text-sm font-medium text-gray-600">{money(settings.betAmount)} per bet</div>
@@ -1400,19 +1545,19 @@ function App() {
 
     const StatusCard = (
       <div className="card p-4">
-        <div className="text-xs font-semibold uppercase tracking-wide text-gray-500 mb-2">Bets through hole {currentHole} <span className="normal-case font-normal">(holes all tee times have finished)</span></div>
+        <div className="text-xs font-semibold uppercase tracking-wide text-gray-500 mb-2">Bets through hole {currentHole} <span className="normal-case font-normal">(ball bets count as soon as both teams can field them)</span></div>
         <div className="grid grid-cols-3 gap-2 text-center">
           <div className="rounded-xl bg-sky-50 p-2.5"><div className="text-xs text-sky-700">Team 1</div><div className="text-2xl font-extrabold text-sky-700">{status.team1}</div></div>
           <div className="rounded-xl bg-gray-50 p-2.5"><div className="text-xs text-gray-500">Net</div><div className="text-lg font-extrabold">{net > 0 ? `T1 +${net}` : net < 0 ? `T2 +${-net}` : 'Even'}</div></div>
           <div className="rounded-xl bg-emerald-50 p-2.5"><div className="text-xs text-emerald-700">Team 2</div><div className="text-2xl font-extrabold text-emerald-700">{status.team2}</div></div>
         </div>
-        <div className="text-center text-xs text-gray-500 mt-2">{net === 0 ? 'All square' : `${net > 0 ? 'Team 1' : 'Team 2'} leads by ${Math.abs(net)} bet${Math.abs(net) > 1 ? 's' : ''} (${money(Math.abs(net) * settings.betAmount)} each)`}</div>
+        <div className="text-center text-xs text-gray-500 mt-2">{net === 0 ? 'All square' : `${net > 0 ? 'Team 1' : 'Team 2'} leads by ${Math.abs(net)} bet${Math.abs(net) > 1 ? 's' : ''} (T1 ${money(settle(currentHole).team1Amt)} each \u00b7 T2 ${money(settle(currentHole).team2Amt)} each)`}</div>
       </div>
     );
 
     const BreakdownCard = (
       <div className="card p-4">
-        <div className="text-xs font-semibold uppercase tracking-wide text-gray-500 mb-2">Betting breakdown (all completed holes)</div>
+        <div className="text-xs font-semibold uppercase tracking-wide text-gray-500 mb-2">Betting breakdown (scores in so far)</div>
         <BreakdownTable data={settle(18)} />
       </div>
     );
