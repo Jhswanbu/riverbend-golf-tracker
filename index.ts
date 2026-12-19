@@ -773,6 +773,20 @@ function parseCorrection(text, round) {
     if (bad >= 0) return { error: `Hole ${bad + 1} = ${scores[bad]} is over double par — check the string.` };
     return { player: match.player, scores };
   }
+  m = t.match(/^(.+?)\s+(front|back)(?:\s+nine)?\s*[:=]?\s*(\d{9})$/i);
+  if (m) {
+    const match = matchName(m[1], allPlayers(round));
+    if (!match.player) return { error: match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}` : `"${m[1]}" isn't in today's setup` };
+    const offset = /^back$/i.test(m[2]) ? 9 : 0;
+    const scores = m[3].split("").map(Number);
+    const bad = scores.findIndex((v, i) => v < 1 || v > 2 * PARS[offset + i]);
+    if (bad >= 0) return { error: `Hole ${offset + bad + 1} = ${scores[bad]} is over double par — check the string.` };
+    return { player: match.player, scores, offset };
+  }
+  m = t.match(/^(.+?)\s+(\d{9})$/);
+  if (m && matchName(m[1], allPlayers(round)).player) {
+    return { error: `Is that ${m[1]}'s front or back nine? Reply "${m[1]} back ${m[2]}" or "${m[1]} front ${m[2]}".` };
+  }
   m = t.match(/^(.+?)\s+hole\s*(\d{1,2})\s*(?:=|is|was)?\s*(\d{1,2})$/i);
   if (m) {
     const hole = Number(m[2]), val = Number(m[3]);
@@ -789,8 +803,11 @@ async function handleCorrection(text, deps) {
   if (!c) return null;
   if (c.error) return { replies: [c.error], round: null };
   const round = deps.round;
-  if (c.scores) round.scores[c.player.id] = c.scores.slice();
-  else {
+  if (c.scores && !c.offset) round.scores[c.player.id] = c.scores.slice();
+  else if (c.scores) {
+    if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
+    c.scores.forEach((v, i) => { round.scores[c.player.id][c.offset + i] = v; });
+  } else {
     if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
     round.scores[c.player.id][c.hole - 1] = c.val;
   }
@@ -812,7 +829,7 @@ const HELP_TEXT = [
   '- "what does Keith owe" / "what does Keith collect"',
   '- "standings" or "settlement"',
   '- "what if Brad hole 5 was 5"',
-  'Corrections: "Keith 756464466765556636" or "Keith hole 5 = 6".',
+  'Corrections: "Keith 756464466765556636", "Sean back 455435656", or "Keith hole 5 = 6".',
 ].join("\n");
 
 function stripAddress(text) {
