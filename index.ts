@@ -1079,6 +1079,7 @@ Deno.serve(async (req) => {
   const savedDates = [...new Set((grows || []).map((g: any) => chicagoToday(g.played_at)))];
 
   let liveRound: any = null;
+  let latestTestRounds: any = botState?.test_rounds || {};
   if (dryRun) {
     liveRound = (botState?.test_rounds && botState.test_rounds[groupId]) || memTestRounds[groupId] || null;
   } else {
@@ -1088,9 +1089,9 @@ Deno.serve(async (req) => {
   const saveRound = async (round: any) => {
     if (dryRun) {
       memTestRounds[groupId] = round;
+      latestTestRounds = { ...latestTestRounds, [groupId]: round };
       if (botState) {
-        const testRounds = { ...(botState.test_rounds || {}), [groupId]: round };
-        await admin.from("groupme_bot_state").upsert({ id: 1, test_rounds: testRounds, seen_ids: seen, updated_at: new Date().toISOString() });
+        await admin.from("groupme_bot_state").upsert({ id: 1, test_rounds: latestTestRounds, seen_ids: seen, updated_at: new Date().toISOString() });
       }
       return;
     }
@@ -1122,7 +1123,7 @@ Deno.serve(async (req) => {
     const nextSeen = [...seen, msgId].slice(-500);
     await admin.from("groupme_bot_state").upsert({
       id: 1, seen_ids: nextSeen,
-      test_rounds: botState.test_rounds || {},
+      test_rounds: latestTestRounds,
       updated_at: new Date().toISOString(),
     }).then(() => {}, () => {});
   }
