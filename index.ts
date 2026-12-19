@@ -715,6 +715,13 @@ function verifyScanRow(row, round, roster) {
     return { ok: false, player, name: player.name, reason: `${player.name}: hole ${overCap + 1} read as ${scores[overCap]} (over double par)` };
   }
   const front = sum(scores.slice(0, 9)), back = sum(scores.slice(9));
+  if (Array.isArray(row.readerDisagreement) && row.readerDisagreement.length) {
+    const holes = row.readerDisagreement.map((d) => `hole ${d.hole} (${d.gpt} vs ${d.Muse})`).join(", ");
+    return {
+      ok: false, player, name: player.name, scores,
+      reason: `${player.name}: readers disagree on ${holes} — held, not entered. Reply "${player.name} " followed by the 18 hole scores as digits to fix it.`,
+    };
+  }
   const ties = [];
   if (row.out != null) ties.push(["OUT", front, row.out]);
   if (row.in != null) ties.push(["IN", back, row.in]);
@@ -740,6 +747,8 @@ function verifyScanRow(row, round, roster) {
 //   readHalf(ref, "front"|"back", targets, timeoutMs) -> {rows}, 9 scores
 //   readWhole(ref, targets, timeoutMs) -> {rows} with 18 scores
 //   reread(ref, row, targets, discrepancyText, timeoutMs) -> {rows}
+//   readSecond(ref, targets, timeoutMs) -> {rows} whole-card second
+//     reader (Claude), optional; absent/failing = GPT-only behavior
 //   now() -> ms clock (optional, for the deadline budget)
 // NO local image processing: the Dec 19, 2026 two-pass crop version
 // (imagescript decode/crop/encode in the isolate) blew the Edge Runtime
@@ -851,7 +860,8 @@ function narrowTargets(rows, round) {
 // and held for a totals mismatch or unsure holes — the cases a careful
 // second look can actually fix. Ambiguous/unknown names stay held as-is.
 function rereadWorthy(v) {
-  return !v.ok && !!v.player && (/holes add to/.test(v.reason || "") || /unsure on hole/.test(v.reason || ""));
+  return !v.ok && !!v.player && (/holes add to/.test(v.reason || "") || /unsure on hole/.test(v.reason || "") ||
+    /readers disagree/.test(v.reason || ""));
 }
 async function verifyHeldRows(rows, round, roster, reread, guard) {
   const targets = narrowTargets(rows, round);
@@ -866,9 +876,17 @@ async function verifyHeldRows(rows, round, roster, reread, guard) {
     try { again = await reread(out[i], targets, v.reason); } catch { again = null; }
     const candidates = (again && again.rows) || [];
     // Accept only a re-read of the same player that now verifies exactly.
+    // When the two readers disagreed, the re-read must also match one
+    // reader's full 18 scores — a third version that merely ties to its
+    // own read of the totals does not resolve the disagreement.
+    const disagree = out[i].readerDisagreement;
     const fixed = candidates.find((r) => {
       const rv = verifyScanRow(r, round, roster);
-      return rv.ok && rv.player.id === v.player.id;
+      if (!rv.ok || rv.player.id !== v.player.id) return false;
+      if (!disagree || !disagree.length) return true;
+      const sameAs = (arr) => Array.isArray(arr) && arr.length === 18 &&
+        arr.every((x, k) => x === rv.scores[k]);
+      return sameAs(out[i].scores) || sameAs(out[i].secondReaderScores);
     });
     if (fixed) out[i] = fixed;
   }
@@ -883,6 +901,49 @@ function isOversizedImage(probe) {
       (probe.width * probe.height > 50_000_000 || Math.max(probe.width, probe.height) > 9000)) return true;
   return false;
 }
+// ---------- second reader (Muse) cross-check ----------
+// Dec 19, 2026: GPT-only reading entered Brad 73 (verified 74) and
+// Hunter 84 (verified 86) because a misread digit tied to a misread
+// written total. A second, independent reader (Claude whole-card read,
+// io.readSecond) now cross-checks every row: any hole where the two
+// readers differ holds the row, named in the reply, even if one version
+// ties. Rows only one reader found, a failed/absent second reader, or
+// no ANTHROPIC_API_KEY all degrade to the previous GPT-only behavior.
+function resolveScanPlayer(row, round) {
+  const inRound = allPlayers(round);
+  if (row.playerId != null) {
+    const p = inRound.find((x) => x.id === Number(row.playerId));
+    if (p) return p;
+  }
+  if (row.name) return matchName(row.name, inRound).player;
+  return null;
+}
+function crossCheckRows(rows, secondRows, round) {
+  if (!secondRows || !secondRows.length) return rows;
+  const secondByPlayer = new Map();
+  for (const r of secondRows) {
+    const p = resolveScanPlayer(r, round);
+    if (p && !secondByPlayer.has(p.id)) secondByPlayer.set(p.id, r);
+  }
+  for (const row of rows || []) {
+    const p = resolveScanPlayer(row, round);
+    if (!p) continue;
+    const other = secondByPlayer.get(p.id);
+    if (!other || !Array.isArray(row.scores) || !Array.isArray(other.scores)) continue;
+    const disagreement = [];
+    for (let i = 0; i < 18; i++) {
+      const a = row.scores[i], b = other.scores[i];
+      if (Number.isInteger(a) && Number.isInteger(b) && a !== b) {
+        disagreement.push({ hole: i + 1, gpt: a, Muse: b });
+      }
+    }
+    if (disagreement.length) {
+      row.readerDisagreement = disagreement;
+      row.secondReaderScores = other.scores.slice();
+    }
+  }
+  return rows;
+}
 async function scanCardFlow(imageUrl, round, roster, io) {
   const targets = allPlayers(round);
   const now = io.now || Date.now;
@@ -890,6 +951,16 @@ async function scanCardFlow(imageUrl, round, roster, io) {
   const remaining = () => deadline - now();
   let rows = null;
   let oversized = false;
+  // Second reader runs in parallel with the GPT passes; skipped when
+  // the budget is already short so it can never delay the reply.
+  let secondPromise = null;
+  if (io.readSecond && remaining() > 40_000) {
+    secondPromise = Promise.resolve()
+      .then(() => io.readSecond(imageUrl, targets,
+        Math.min(75_000, Math.max(10_000, remaining() - 25_000))))
+      .then((r) => (r && r.rows) || null)
+      .catch(() => null); // second reader failure = GPT-only behavior
+  }
   if (io.probe) {
     try { oversized = isOversizedImage(await io.probe(imageUrl)); }
     catch { oversized = false; } // unknown size is safe: no local decode
@@ -908,6 +979,18 @@ async function scanCardFlow(imageUrl, round, roster, io) {
     // Fallback (or oversized): the original single whole-card pass.
     const whole = await io.readWhole(imageUrl, targets, Math.max(15_000, remaining() - 15_000));
     rows = (whole && whole.rows) || [];
+  }
+  if (secondPromise) {
+    // Wait for the cross-check only while the budget comfortably allows;
+    // a slow second reader is dropped, never allowed to delay the reply.
+    const waitMs = remaining() - 20_000;
+    if (waitMs > 0) {
+      const secondRows = await Promise.race([
+        secondPromise,
+        new Promise((res) => setTimeout(() => res(null), waitMs)),
+      ]);
+      if (secondRows) rows = crossCheckRows(rows, secondRows, round);
+    }
   }
   rows = await verifyHeldRows(rows, round, roster,
     (row, narrowed, why) => io.reread(imageUrl, row, narrowed, why,
@@ -1311,11 +1394,47 @@ async function probeCardImage(imageUrl: string) {
   const dims = parseImageHeader(head);
   return { bytes, width: dims?.width ?? null, height: dims?.height ?? null };
 }
+// Second reader: Claude (Anthropic Messages API, URL image source —
+// Anthropic fetches the GroupMe image, still no local image work).
+// Cross-checks the GPT read in scanCardFlow; disagreement holds the
+// row. No ANTHROPIC_API_KEY secret = readSecond absent = GPT-only,
+// exactly the previous behavior.
+async function claudeVisionJson(apiKey: string, prompt: string, imageUrl: string, timeoutMs?: number) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    signal: AbortSignal.timeout(timeoutMs || 75_000),
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-5-5",
+      max_tokens: 6000,
+      messages: [{ role: "user", content: [
+        { type: "image", source: { type: "url", url: imageUrl } },
+        { type: "text", text: prompt },
+      ] }],
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error?.message || "claude vision request failed");
+  const text = (data.content || []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
+  const start = text.indexOf("{"), end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("claude vision returned no JSON");
+  return JSON.parse(text.slice(start, end + 1));
+}
 async function scanCard(imageUrl: string, round: any, roster?: any) {
   const apiKey = Deno.env.get("OPENAI_API_KEY") ?? Deno.env.get("OpenAI Scorecard Scanning");
   if (!apiKey) throw new Error("scanning secret missing on server");
+  const anthropicKey = Deno.env.get("ANTHROPIC_API_KEY");
+  if (!anthropicKey) console.log("groupme-bot: ANTHROPIC_API_KEY not set, GPT-only card reading");
   return scanCardFlow(imageUrl, round, roster || [], {
     probe: probeCardImage,
+    readSecond: anthropicKey
+      ? (ref: string, targets: any[], timeoutMs: number) =>
+          claudeVisionJson(anthropicKey, wholeCardPrompt(targets), ref, timeoutMs)
+      : undefined,
     readHalf: (ref: string, half: string, targets: any[], timeoutMs: number) =>
       visionJson(apiKey, halfCardPrompt(targets, half), ref, timeoutMs),
     readWhole: (ref: string, targets: any[], timeoutMs: number) =>
