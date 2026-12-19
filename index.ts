@@ -1,0 +1,1130 @@
+// groupme-bot: the B Group GroupMe chat as an interface to the Riverbend
+// apps. GroupMe POSTs every message in the group to this function's
+// callback URL; the bot (1) auto-sets-up the round from a captain-format
+// setup message, (2) reads scorecard photos and enters verified rows,
+// replying with totals/standing/settlement, (3) accepts correction
+// strings, and (4) answers audit questions computed ONLY from the
+// embedded settlement ENGINE (verbatim from scorekeeper/index.html, so
+// the chat, the tracker, and the scorekeeper can never disagree).
+//
+// AUTH MODEL: GroupMe cannot send Supabase headers, so this ONE function
+// deploys with Verify JWT OFF. The gate is instead: (a) a secret key in
+// the callback URL query (?k=GROUPME_CALLBACK_KEY), (b) a group_id
+// allowlist (GROUPME_GROUP_IDS), (c) sender_type bot/system ignored,
+// (d) message-id dedupe. The bot_id lives only in function secrets.
+// Writes go through the service role; live_round / round_draft /
+// groupme_bot_state keep RLS on with no anon policies.
+//
+// TEST CHAT: group ids in GROUPME_DRY_RUN_GROUPS never write live_round
+// or round_draft. Their round lives in groupme_bot_state.test_rounds
+// (in-memory fallback if that table is not migrated yet), so the whole
+// flow — setup, photos, corrections, audit — can be rehearsed in a
+// test chat without touching the real round. Remove the test group id
+// from that secret (or just use the real chat's id, not listed there)
+// to go live.
+//
+// The bot NEVER saves/finalizes a round to `games`. When every score is
+// in it replies with the settlement and says the round is ready to save
+// in the app. (A guarded "save round" chat command was considered and
+// deliberately left out for v1.)
+import { createClient } from "jsr:@supabase/supabase-js@2";
+
+/* === BOT CORE BEGIN === */
+// Everything between the BOT CORE markers is plain JS with no Deno or
+// network dependencies, so tests/test_groupme_bot.mjs can extract and
+// run it offline with mocked deps. Do not add TS annotations in here.
+
+const PARS = [5, 4, 4, 3, 4, 4, 3, 5, 4, 4, 4, 5, 4, 3, 4, 4, 3, 5];
+const APP_URL = "https://jhswanbu.github.io/riverbend-golf-tracker/";
+const SCOREKEEPER_URL = "https://jhswanbu.github.io/riverbend-golf-tracker/scorekeeper.html";
+const moneyFmt = (n) => (n < 0 ? "-$" : "$") + Math.abs(n).toFixed(2).replace(/\.00$/, "");
+const sum = (a) => a.reduce((x, y) => x + y, 0);
+
+// --- setup parser (verbatim from proactivity/groupme-bgroup-auto-setup/
+//     setup-parser.mjs, `export` keywords stripped) ---
+const TEE = { w: "White", b: "Blue", c: "Combo", r: "Red" };
+const norm = (s) =>
+  (s || "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+
+// Short chat names that are ambiguous or nickname-only on the roster.
+// Verified from the Dec 18, 2026 setup (Jon confirmed the read).
+const ALIASES = {
+  mark: "Mark Elliott", // not Mark Waldheim
+  tate: "Kirk Tate", // Kyle Tate is "Kyle"
+  kyle: "Kyle Tate",
+  nobles: "Mike Nobles",
+  jon: "Jon Swanburg",
+};
+
+// A message is a setup candidate only with strong structure, so normal
+// chat about teams never triggers it. An explicit SETUP first line also works.
+function looksLikeSetup(text) {
+  if (!text) return false;
+  if (/^\s*setup\b/i.test(text)) return true;
+  const hasBets = /^\s*bets?\b/im.test(text);
+  const hasGroups = /^\s*group\s*\d+/im.test(text);
+  const hasTeams = /^\s*team\s*[12]\b/im.test(text);
+  const teeLines = (text.match(/[-–—]\s*[wbcr]\b/gim) || []).length;
+  return (hasTeams && (hasBets || hasGroups)) || (teeLines >= 8 && hasBets && hasGroups);
+}
+
+function nameEntries(raw) {
+  // "Tate/Jay - r (1 a side each)" -> two entries, tee Red, stroke note kept.
+  let s = raw.replace(/\s+/g, " ").trim();
+  let note = null;
+  const paren = s.match(/\(([^)]*)\)\s*$/);
+  if (paren) { note = paren[1].trim(); s = s.slice(0, paren.index).trim(); }
+  let tee = null;
+  const tm = s.match(/^(.+?)\s*[-–—]\s*([wbcr])$/i);
+  if (tm) { s = tm[1].trim(); tee = TEE[tm[2].toLowerCase()]; }
+  return s.split("/").map((n) => ({ name: n.replace(/[.,;]+$/, "").trim(), tee, note }))
+    .filter((e) => e.name);
+}
+
+function parseSetup(text) {
+  const out = { team1: [], team2: [], groups: [], bets: [], allBalls: [],
+    betAmount: null, birdieBonus: null, parOrBetterBonus: null, notes: [] };
+  let section = null, groupIdx = -1, unlabeledBlock = 1;
+  const push = (arr, content) =>
+    (content || "").split(",").map((x) => x.trim()).filter(Boolean)
+      .forEach((n) => arr.push(...nameEntries(n)));
+  const parseBets = (content) => {
+    (content || "").split(",").map((x) => x.trim()).filter(Boolean).forEach((tok) => {
+      const nums = (tok.match(/\d+/g) || []).map(Number).filter((n) => n >= 1 && n <= 18);
+      if (!nums.length) return;
+      const idx = [...new Set(nums.map((n) => n - 1))].sort((a, b) => a - b);
+      if (idx.length && !out.bets.some((b) => b.join(",") === idx.join(","))) out.bets.push(idx);
+    });
+  };
+
+  for (const rawLine of (text || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (section === "unlabeled" && unlabeledBlock === 1 && out.team1.length) unlabeledBlock = 2;
+      continue;
+    }
+    let m;
+    if (/^setup\b/i.test(line)) continue;
+    if ((m = line.match(/^team\s*1\b\s*:?\s*(.*)$/i))) { section = "team1"; if (m[1]) push(out.team1, m[1]); continue; }
+    if ((m = line.match(/^team\s*2\b\s*:?\s*(.*)$/i))) { section = "team2"; if (m[1]) push(out.team2, m[1]); continue; }
+    if ((m = line.match(/^bets?\b\s*:?\s*(.*)$/i))) { section = "bets"; if (m[1]) parseBets(m[1]); continue; }
+    if ((m = line.match(/^all\s*balls?\b\s*:?\s*(.*)$/i))) {
+      section = "allballs";
+      ((m[1] || "").match(/\d+/g) || []).map(Number).filter((n) => n >= 1 && n <= 18)
+        .forEach((h) => { if (!out.allBalls.includes(h)) out.allBalls.push(h); });
+      continue;
+    }
+    if ((m = line.match(/^group\s*(\d+)\s*:?\s*(.*)$/i))) {
+      section = "group"; groupIdx = out.groups.length; out.groups.push([]);
+      if (m[2]) push(out.groups[groupIdx], m[2]);
+      continue;
+    }
+    const money = line.match(/\$\s*(\d+(?:\.\d+)?)/);
+    if (money && /\bbet/i.test(line)) out.betAmount = Number(money[1]);
+    if (/birdie/i.test(line)) out.birdieBonus = !/\b(no|off|without)\b/i.test(line);
+    if (/par or better/i.test(line)) out.parOrBetterBonus = !/\b(no|off|without)\b/i.test(line);
+    if (section === "team1") { push(out.team1, line); continue; }
+    if (section === "team2") { push(out.team2, line); continue; }
+    if (section === "bets" && /\d/.test(line)) { parseBets(line); continue; }
+    if (section === "bets") { section = null; out.notes.push(line); continue; }
+    if (section === "group" && groupIdx >= 0) { push(out.groups[groupIdx], line); continue; }
+    // Unlabeled captain format: name lines before any header are team
+    // blocks, but only lines that look like names (optional tee mark).
+    // Anything else ("Play the ball up everywhere") is a note.
+    if (/^[A-Za-z][A-Za-z .'/]*(\s*[-–—]\s*[wbcr])?(\s*\([^)]*\))?$/i.test(line) &&
+        line.replace(/\([^)]*\)/, "").trim().split(/\s+/).length <= 4) {
+      section = "unlabeled";
+      push(unlabeledBlock === 2 ? out.team2 : out.team1, line);
+      continue;
+    }
+    out.notes.push(line);
+  }
+  out.groups = out.groups.filter((g) => g.length);
+  return out;
+}
+
+// Resolve a chat name to exactly one roster player, or report why not.
+// Never guesses between two plausible players.
+function matchName(raw, players) {
+  const n = norm(raw);
+  const exact = players.filter((p) => norm(p.name) === n);
+  if (exact.length === 1) return { player: exact[0], how: "exact" };
+  if (ALIASES[n]) {
+    const a = players.filter((p) => norm(p.name) === norm(ALIASES[n]));
+    if (a.length === 1) return { player: a[0], how: "alias" };
+  }
+  const parts = n.split(" ");
+  const first = parts[0], last = parts[parts.length - 1];
+  const cands = (fn) => players.filter(fn);
+  const tries = [
+    ["first+last", (p) => { const t = norm(p.name).split(" "); return parts.length >= 2 && t[0] === first && t[t.length - 1] === last; }],
+    ["first+initial", (p) => { const t = norm(p.name).split(" "); return parts.length >= 2 && last.length === 1 && t[0] === first && t[t.length - 1][0] === last; }],
+    ["first", (p) => parts.length === 1 && norm(p.name).split(" ")[0] === first],
+    ["surname", (p) => { const t = norm(p.name).split(" "); return parts.length === 1 && t[t.length - 1] === last; }],
+  ];
+  for (const [how, fn] of tries) {
+    const hits = cands(fn);
+    if (hits.length === 1) return { player: hits[0], how };
+    if (hits.length > 1) return { player: null, how, ambiguous: hits.map((p) => p.name) };
+  }
+  return { player: null, how: "none", ambiguous: [] };
+}
+
+// Full resolution: teams + groups to roster ids, with every problem listed.
+// The bot only writes the round when problems is empty; otherwise it
+// replies in GroupMe naming what it could not resolve.
+function resolveSetup(parsed, players) {
+  const problems = [], assumptions = [];
+  const resolveList = (list, label) => list.map((e) => {
+    const r = matchName(e.name, players);
+    if (!r.player) {
+      problems.push(r.ambiguous?.length
+        ? `${label}: "${e.name}" could be ${r.ambiguous.join(" or ")}`
+        : `${label}: "${e.name}" is not on the roster`);
+      return null;
+    }
+    if (r.how === "alias") assumptions.push(`${e.name} = ${r.player.name}`);
+    return { id: r.player.id, name: r.player.name, tee: e.tee || r.player.tees || "White", note: e.note || null };
+  }).filter(Boolean);
+
+  const team1 = resolveList(parsed.team1, "Team 1");
+  const team2 = resolveList(parsed.team2, "Team 2");
+  const teamIds = new Set([...team1, ...team2].map((p) => p.id));
+  if (teamIds.size !== team1.length + team2.length) problems.push("A player appears on both teams (or twice)");
+  if (team1.length < 2 || team2.length < 2) problems.push("Each team needs at least 2 players");
+
+  let groups = parsed.groups.map((g, i) => ({
+    id: i + 1, time: "",
+    playerIds: [...new Set(resolveList(g, `Group ${i + 1}`).map((p) => p.id).filter((id) => teamIds.has(id)))],
+  })).filter((g) => g.playerIds.length);
+  if (groups.length) {
+    const grouped = new Set(groups.flatMap((g) => g.playerIds));
+    const missing = [...teamIds].filter((id) => !grouped.has(id));
+    if (missing.length) {
+      const byId = Object.fromEntries([...team1, ...team2].map((p) => [p.id, p.name]));
+      problems.push(`Not in any group: ${missing.map((id) => byId[id]).join(", ")}`);
+    }
+  }
+  const strokeNotes = [...team1, ...team2].filter((p) => p.note)
+    .map((p) => `${p.name}: ${p.note} (bake into entered scores, no app setting)`);
+  return { team1, team2, groups, problems, assumptions: [...new Set(assumptions)], strokeNotes };
+}
+
+// --- settlement ENGINE (verbatim from scorekeeper/index.html) ---
+/* === ENGINE BEGIN ===
+   The settlement engine, originally copied from the tracker app
+   (index.html): describe, generateBetConfiguration, sanitizeConfig, sc,
+   holeComplete, getHoleWinner, settle, tally, calcMoney — plus
+   auditTrail (scorekeeper only). Plumbing: the app reads the component
+   state variables teams / scores / settings / COURSE directly; here
+   createEngine(pars, teams, scores, settings) binds those same names
+   in a closure, with COURSE rebuilt from the round's (editable) par
+   row. DIVERGED from the app 2026-11-20 at Jon's direction, to match
+   the workbook: Team Par or Better is the aggregate all-balls rule,
+   ball bets field from the scores present (a blank voids only the
+   Par or Better bet, and only for the team with the blank), and
+   auditTrail replays the press walk for the Audit view.
+   The offline test harness extracts this block and runs it under node. */
+var describe = (players) => `Best ${players.map(p => p + 1).join(' & ')} ball${players.length > 1 ? 's' : ''}`;
+
+// Default split: e.g. 4 per team, 2 bets -> bet 1 = balls 1&2, bet 2 = balls 3&4
+function generateBetConfiguration(numBets, N) {
+  N = Math.max(1, N);
+  numBets = Math.max(1, Math.min(numBets, N));
+  const per = Math.max(1, Math.floor(N / numBets));
+  const config = [];
+  for (let i = 0; i < numBets; i++) {
+    const players = [];
+    for (let j = i * per; j < (i + 1) * per && j < N; j++) players.push(j);
+    config.push({ betNumber: i + 1, players, description: describe(players) });
+  }
+  return config;
+}
+
+// Keep a manual configuration valid when team sizes change
+function sanitizeConfig(config, N, numBets) {
+  const cfg = (config || []).map(b => ({ players: (b.players || []).filter(p => p < N) })).filter(b => b.players.length);
+  if (!cfg.length) return generateBetConfiguration(numBets, N);
+  return cfg.map((b, i) => ({ betNumber: i + 1, players: b.players, description: describe(b.players) }));
+}
+
+function createEngine(pars, teams, scores, settings) {
+  const COURSE = { holes: pars.map((par, i) => ({ hole: i + 1, par })) };
+  const allTeamPlayers = [...teams.team1, ...teams.team2];
+
+  const sc = (pid, i) => (scores[pid] ? scores[pid][i] : null);
+
+  // holeComplete marks a fully-entered hole; getHoleWinner uses it for
+  // the odd-player trim. (Team Par or Better checks each team's own
+  // completeness separately, inside settle.)
+  const holeComplete = (i) => allTeamPlayers.length > 0 && allTeamPlayers.every(p => sc(p.id, i) !== null);
+
+  // Ball bets follow the workbook (Jon's call, 2026-11-20): a bet scores
+  // on a hole whenever both teams can field that bet's balls from the
+  // scores present — a blank score drops out instead of voiding the
+  // hole. A bet a team cannot field (too few scores in) is void on that
+  // hole and reported as a tie, so it moves no press. On a complete
+  // hole this is exactly the old behavior, odd-player trim included.
+  const getHoleWinner = (hole) => {
+    const i = hole - 1;
+    let t1 = teams.team1.map(p => sc(p.id, i)).filter(s => s !== null).sort((a, b) => a - b);
+    let t2 = teams.team2.map(p => sc(p.id, i)).filter(s => s !== null).sort((a, b) => a - b);
+    if (!t1.length || !t2.length) return null;
+    if (holeComplete(i) && teams.hasOddPlayers) {
+      if (teams.teamWithExtra === 'team1' && t1.length > t2.length) t1 = t1.slice(0, -1);
+      else if (teams.teamWithExtra === 'team2' && t2.length > t1.length) t2 = t2.slice(0, -1);
+    }
+    return settings.betConfiguration.map((bc, betIndex) => {
+      const a = bc.players.filter(p => p < t1.length).map(p => t1[p]);
+      const b = bc.players.filter(p => p < t2.length).map(p => t2[p]);
+      if (a.length < bc.players.length || b.length < bc.players.length) return { betIndex, winner: 'tie' };
+      const ta = a.reduce((x, y) => x + y, 0), tb = b.reduce((x, y) => x + y, 0);
+      return { betIndex, winner: ta < tb ? 'team1' : tb < ta ? 'team2' : 'tie' };
+    });
+  };
+
+  // Settle everything through a hole. Returns bets won per category and the dollars each
+  // player on a team wins/loses (identical for everyone on the same team, whatever their tee time).
+  const settle = (throughHole = 18) => {
+    const amt = settings.betAmount;
+    const ball = settings.betConfiguration.map(b => ({ key: 'ball', label: `Bet ${b.betNumber}: ${b.description}`, t1: 0, t2: 0 }));
+    const bonus = { key: 'birdie', label: 'Birdie bonus', t1: 0, t2: 0 };
+    const par = { key: 'par', label: 'Team Par or Better', t1: 0, t2: 0 };
+    const allb = { key: 'allballs', label: 'All balls', t1: 0, t2: 0 };
+    const side = { team1: 't1', team2: 't2' };
+    // Bet structure (Jon's rule, 2026-10-30): Nassau with automatic two-down
+    // presses, scored separately on each nine. Each ball bet starts a nine as one
+    // running bet; holes won/lost move its differential and ties change nothing.
+    // Whenever a bet newly reaches two down (either side), a press bet starts on
+    // the next hole and runs alongside it to the end of the nine. At the end of a
+    // nine, every running bet goes to whichever team is up in it; a level bet is a
+    // push. Mid-nine standings show the bets as they currently stand.
+    const openBets = settings.betConfiguration.map(() => [0]);
+    const awardOpenBets = () => { openBets.forEach((bets, bi) => { bets.forEach(d => { if (d > 0) ball[bi].t1++; else if (d < 0) ball[bi].t2++; }); }); };
+    for (let hole = 1; hole <= throughHole; hole++) {
+      const i = hole - 1, hp = COURSE.holes[i].par;
+      if (hole === 10) { awardOpenBets(); openBets.forEach((bets, bi) => { openBets[bi] = [0]; }); }
+      (getHoleWinner(hole) || []).forEach(x => {
+        const delta = x.winner === 'team1' ? 1 : x.winner === 'team2' ? -1 : 0;
+        if (delta === 0) return;
+        const bets = openBets[x.betIndex];
+        let presses = 0;
+        for (let k = 0; k < bets.length; k++) {
+          const prev = bets[k];
+          bets[k] = prev + delta;
+          if (Math.abs(bets[k]) === 2 && Math.abs(prev) < 2) presses++;
+        }
+        for (let k = 0; k < presses; k++) bets.push(0);
+      });
+      ['team1', 'team2'].forEach(t => {
+        if (settings.birdieBonus) teams[t].forEach(p => { const s = sc(p.id, i); if (s !== null) { const u = hp - s; if (u >= 1) bonus[side[t]] += Math.min(u, 3); } });
+        if (settings.parOrBetterBonus) {
+          // Jon's rule (2026-11-19, matching the workbook's Team Par or
+          // Better): ONE extra bet for the team when the sum of ALL its
+          // players' scores on the hole is at or under par times the
+          // number of players on the team. Every ball counts, not just
+          // the balls carrying bets. This is the ONLY award a blank
+          // score can void (Jon, 2026-11-20): the team's own card must
+          // be complete — a blank anywhere on the OTHER team does not
+          // cost this team its bonus, exactly as on the workbook's
+          // per-team cards.
+          const mine = teams[t].map(p => sc(p.id, i));
+          if (mine.length > 0 && mine.every(s => s !== null) && mine.reduce((x, y) => x + y, 0) <= hp * mine.length) par[side[t]] += 1;
+        }
+      });
+    }
+    awardOpenBets();
+    if (settings.allBalls) {
+      [settings.allBallsFront, settings.allBallsBack].forEach(h => {
+        if (!h || throughHole < h) return;
+        const a = teams.team1.map(p => sc(p.id, h - 1)).filter(s => s !== null);
+        const b = teams.team2.map(p => sc(p.id, h - 1)).filter(s => s !== null);
+        if (a.length === teams.team1.length && b.length === teams.team2.length) {
+          const ta = a.reduce((x, y) => x + y, 0), tb = b.reduce((x, y) => x + y, 0);
+          if (ta < tb) allb.t1++; else if (tb < ta) allb.t2++;
+        }
+      });
+    }
+    const rows = [...ball, ...(settings.birdieBonus ? [bonus] : []), ...(settings.parOrBetterBonus ? [par] : []), ...(settings.allBalls ? [allb] : [])]
+      .map(r => ({ ...r, net: r.t1 - r.t2 }));
+    const t1Bets = rows.reduce((a, r) => a + r.t1, 0), t2Bets = rows.reduce((a, r) => a + r.t2, 0);
+    const totalNet = t1Bets - t2Bets;
+    const n1 = teams.team1.length, n2 = teams.team2.length;
+    // The losing side pays `amt` per net bet each; the winning side splits the pot evenly among its players.
+    const f1 = totalNet > 0 && n1 ? amt * n2 / n1 : amt;
+    const f2 = totalNet < 0 && n2 ? amt * n1 / n2 : amt;
+    const r2 = (v) => Math.round(v * 100) / 100;
+    rows.forEach(r => { r.team1Amt = r2(r.net * f1); r.team2Amt = r2(-r.net * f2); });
+    const team1Amt = r2(totalNet * f1), team2Amt = r2(-totalNet * f2);
+    const moneyMap = {};
+    teams.team1.forEach(p => { moneyMap[p.id] = team1Amt; });
+    teams.team2.forEach(p => { moneyMap[p.id] = team2Amt; });
+    return { rows, t1Bets, t2Bets, totalNet, team1Amt, team2Amt, betAmount: amt, money: moneyMap };
+  };
+  // Bet-by-bet audit trail (scorekeeper only, 2026-11-20 — the online
+  // version of the workbook's Audit tab): replay the same press walk
+  // settle() runs and record, for every bet and hole, the two ball
+  // sums, who won the hole, the original bet's running status, how
+  // many presses are running, and the running tally of bets won in
+  // that nine. A bet a team cannot field on a hole is void there
+  // (an all-null row), exactly as the workbook's Audit tab shows it.
+  const auditTrail = () => {
+    const openBets = settings.betConfiguration.map(() => [0]);
+    const betsOut = settings.betConfiguration.map((bc) => ({ betNumber: bc.betNumber, description: bc.description, holes: [], total: { t1: 0, t2: 0 } }));
+    const counts = (bets) => ({ t1: bets.filter(d => d > 0).length, t2: bets.filter(d => d < 0).length });
+    let frontFinal = null;
+    for (let hole = 1; hole <= 18; hole++) {
+      const i = hole - 1, hp = COURSE.holes[i].par;
+      if (hole === 10) { frontFinal = openBets.map(counts); openBets.forEach((bets, bi) => { openBets[bi] = [0]; }); }
+      const winners = getHoleWinner(hole) || [];
+      const spawned = settings.betConfiguration.map(() => 0);
+      winners.forEach(x => {
+        const delta = x.winner === 'team1' ? 1 : x.winner === 'team2' ? -1 : 0;
+        if (delta === 0) return;
+        const bets = openBets[x.betIndex];
+        let presses = 0;
+        for (let k = 0; k < bets.length; k++) {
+          const prev = bets[k];
+          bets[k] = prev + delta;
+          if (Math.abs(bets[k]) === 2 && Math.abs(prev) < 2) presses++;
+        }
+        for (let k = 0; k < presses; k++) bets.push(0);
+        spawned[x.betIndex] = presses;
+      });
+      // Display sums, fielded exactly as getHoleWinner fields them.
+      let s1 = teams.team1.map(p => sc(p.id, i)).filter(s => s !== null).sort((a, b) => a - b);
+      let s2 = teams.team2.map(p => sc(p.id, i)).filter(s => s !== null).sort((a, b) => a - b);
+      if (holeComplete(i) && teams.hasOddPlayers) {
+        if (teams.teamWithExtra === 'team1' && s1.length > s2.length) s1 = s1.slice(0, -1);
+        else if (teams.teamWithExtra === 'team2' && s2.length > s1.length) s2 = s2.slice(0, -1);
+      }
+      settings.betConfiguration.forEach((bc, bi) => {
+        const a = bc.players.filter(p => p < s1.length).map(p => s1[p]);
+        const b = bc.players.filter(p => p < s2.length).map(p => s2[p]);
+        if (a.length < bc.players.length || b.length < bc.players.length) {
+          betsOut[bi].holes.push({ hole: hole, par: hp, t1: null, t2: null, winner: 'void', orig: null, presses: null, tally: null });
+          return;
+        }
+        const w = winners.find(x => x.betIndex === bi);
+        const c = counts(openBets[bi]);
+        betsOut[bi].holes.push({
+          hole: hole, par: hp,
+          t1: a.reduce((x, y) => x + y, 0), t2: b.reduce((x, y) => x + y, 0),
+          winner: w ? w.winner : 'tie',
+          orig: openBets[bi][0],
+          // Presses RUNNING on this hole, the workbook Audit tab's
+          // count: a press spawned by this hole starts play on the
+          // NEXT hole, so it is not counted yet. (A just-spawned
+          // press sits at 0, so the tally needs no such adjustment.)
+          presses: openBets[bi].length - 1 - spawned[bi],
+          tally: [c.t1, c.t2]
+        });
+      });
+    }
+    const backFinal = openBets.map(counts);
+    betsOut.forEach((bo, bi) => { bo.total = { t1: (frontFinal ? frontFinal[bi].t1 : 0) + backFinal[bi].t1, t2: (frontFinal ? frontFinal[bi].t2 : 0) + backFinal[bi].t2 }; });
+    return { bets: betsOut };
+  };
+  const tally = (h) => { const r = settle(h); return { team1: r.t1Bets, team2: r.t2Bets }; };
+  const calcMoney = (h = 18) => settle(h).money;
+
+  return { getHoleWinner: getHoleWinner, settle: settle, tally: tally, calcMoney: calcMoney, sc: sc, holeComplete: holeComplete, auditTrail: auditTrail };
+}
+/* === ENGINE END === */
+
+// ---------- dates (America/Chicago, the group's timezone) ----------
+function chicagoToday(nowIso) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Chicago", year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date(nowIso || Date.now()));
+  const g = (t) => parts.find((p) => p.type === t).value;
+  return `${g("year")}-${g("month")}-${g("day")}`;
+}
+function addDays(ymd, n) {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + n));
+  return dt.toISOString().slice(0, 10);
+}
+// The tracker compares roundDate against new Date().toDateString()
+// ("Sat Dec 19 2026"), so live state must carry that exact format.
+function trackerDateStr(ymd) {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][dt.getUTCDay()];
+  const mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1];
+  return `${wd} ${mo} ${String(d).padStart(2, "0")} ${y}`;
+}
+function ymdFromTrackerDate(s) {
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const d = new Date(s);
+  if (isNaN(d)) return null;
+  // toDateString strings carry no tz; read the calendar fields directly.
+  const m = String(s).match(/(\w{3}) (\d{1,2}) (\d{4})/);
+  if (!m) return null;
+  const months = { Jan: 1, Feb: 2, Mar: 3, Apr: 4, May: 5, Jun: 6, Jul: 7, Aug: 8, Sep: 9, Oct: 10, Nov: 11, Dec: 12 };
+  if (!months[m[1]]) return null;
+  return `${m[3]}-${String(months[m[1]]).padStart(2, "0")}-${String(Number(m[2])).padStart(2, "0")}`;
+}
+
+// ---------- player / settings shapes ----------
+function rowToPlayer(r) {
+  const st = r.stats || {};
+  return {
+    id: Number(r.id), name: r.name, tees: r.tees || "White",
+    ghinNumber: r.ghin_number || r.ghinNumber || "",
+    handicapIndex: (r.handicap_index ?? r.handicapIndex) == null ? null : Number(r.handicap_index ?? r.handicapIndex),
+    photoUrl: r.photo_url || r.photoUrl || "", email: r.email || "",
+    appRole: r.app_role || r.appRole || "player",
+    stats: {
+      rounds: st.rounds ?? r.rounds ?? 0,
+      avgScore: Number(st.avgScore ?? r.avg_score) || 0,
+      lowScore: st.lowScore ?? r.low_score ?? null,
+      highScore: st.highScore ?? r.high_score ?? null,
+      moneyWon: Number(st.moneyWon ?? r.money_won) || 0,
+    },
+  };
+}
+
+// Defaults match the usual game unless the setup text says otherwise.
+function buildBotSettings(parsed, teamSizes) {
+  let bets = parsed.bets && parsed.bets.length ? parsed.bets : null;
+  if (!bets) {
+    const pairs = Math.min(Math.floor(Math.min(teamSizes[0], teamSizes[1]) / 2), 8);
+    bets = Array.from({ length: pairs }, (_, i) => [2 * i, 2 * i + 1]);
+  }
+  const allBalls = parsed.allBalls && parsed.allBalls.length >= 2;
+  return {
+    betAmount: parsed.betAmount != null ? parsed.betAmount : 5,
+    birdieBonus: parsed.birdieBonus != null ? parsed.birdieBonus : true,
+    parOrBetterBonus: parsed.parOrBetterBonus != null ? parsed.parOrBetterBonus : false,
+    allBalls: !!allBalls,
+    allBallsFront: allBalls ? parsed.allBalls[0] : 5,
+    allBallsBack: allBalls ? parsed.allBalls[1] : 18,
+    bets, // 0-based ball index pairs, parser shape
+  };
+}
+function trackerSettings(s) {
+  return {
+    numBets: s.bets.length, betAmount: s.betAmount,
+    betConfiguration: s.bets.map((pl, i) => ({ betNumber: i + 1, players: pl.slice(), description: describe(pl) })),
+    birdieBonus: s.birdieBonus, parOrBetterBonus: s.parOrBetterBonus,
+    allBalls: s.allBalls, allBallsFront: s.allBallsFront, allBallsBack: s.allBallsBack,
+  };
+}
+function engineSettings(s) {
+  return {
+    betAmount: s.betAmount,
+    betConfiguration: s.bets.map((pl, i) => ({ betNumber: i + 1, players: pl.slice(), description: describe(pl) })),
+    birdieBonus: s.birdieBonus, parOrBetterBonus: s.parOrBetterBonus,
+    allBalls: s.allBalls, allBallsFront: s.allBallsFront, allBallsBack: s.allBallsBack,
+  };
+}
+// Inverse of trackerSettings, for reading a live state someone else wrote.
+function settingsFromTracker(ts) {
+  const s = ts || {};
+  let bets = null;
+  if (Array.isArray(s.betConfiguration)) bets = s.betConfiguration.map((b) => (b.players || []).slice());
+  else if (Array.isArray(s.betConfig)) bets = s.betConfig.map((pl) => (pl || []).map((n) => n - 1));
+  const holes = Array.isArray(s.allBallsHoles) ? s.allBallsHoles : [];
+  return {
+    betAmount: Number(s.betAmount) || 5,
+    birdieBonus: !!s.birdieBonus, parOrBetterBonus: !!s.parOrBetterBonus,
+    allBalls: !!s.allBalls,
+    allBallsFront: s.allBallsFront != null ? s.allBallsFront : holes[0],
+    allBallsBack: s.allBallsBack != null ? s.allBallsBack : holes[1],
+    bets: bets || [],
+  };
+}
+
+// A "round" is the bot's canonical in-memory shape; both app states are
+// projections of it, so tracker and scorekeeper always agree.
+function roundFromSetup(resolved, settings, dateYmd, rosterById) {
+  const mk = (list) => list.map((p) => {
+    const base = rosterById[p.id] ? rowToPlayer(rosterById[p.id]) : { id: p.id, name: p.name, tees: p.tee, stats: { rounds: 0, avgScore: 0, lowScore: null, highScore: null, moneyWon: 0 } };
+    return { ...base, tees: p.tee || base.tees };
+  });
+  const team1 = mk(resolved.team1), team2 = mk(resolved.team2);
+  const scores = {};
+  [...team1, ...team2].forEach((p) => { scores[p.id] = Array(18).fill(null); });
+  return {
+    date: dateYmd, team1, team2, groups: resolved.groups,
+    settings, scores, notes: resolved.notes || [],
+    strokeNotes: resolved.strokeNotes || [], assumptions: resolved.assumptions || [],
+  };
+}
+function liveStateFromRound(r) {
+  return {
+    teams: {
+      team1: r.team1, team2: r.team2,
+      hasOddPlayers: r.team1.length !== r.team2.length,
+      teamWithExtra: r.team1.length === r.team2.length ? null : (r.team1.length > r.team2.length ? "team1" : "team2"),
+    },
+    scores: r.scores, settings: trackerSettings(r.settings), groups: r.groups,
+    selected: [...r.team1, ...r.team2].map((p) => p.id),
+    currentHole: 1, roundDate: trackerDateStr(r.date),
+  };
+}
+function draftEntryFromRound(r) {
+  const assign = {}, tees = {};
+  const groupOf = {};
+  (r.groups || []).forEach((g) => (g.playerIds || []).forEach((id) => { groupOf[id] = g.id; }));
+  r.team1.forEach((p) => { assign[p.id] = { team: 1, group: groupOf[p.id] || 0 }; tees[p.id] = p.tees; });
+  r.team2.forEach((p) => { assign[p.id] = { team: 2, group: groupOf[p.id] || 0 }; tees[p.id] = p.tees; });
+  return {
+    date: r.date, assign, tees, scores: r.scores, pars: PARS.slice(),
+    betAmount: r.settings.betAmount,
+    bets: r.settings.bets.map((pl) => ({ a: pl[0] + 1, b: pl.length > 1 ? pl[1] + 1 : "" })),
+    betsTouched: true, birdieBonus: r.settings.birdieBonus,
+    parOrBetterBonus: r.settings.parOrBetterBonus, allBalls: r.settings.allBalls,
+    allBallsFront: r.settings.allBallsFront, allBallsBack: r.settings.allBallsBack,
+    newPlayers: [],
+  };
+}
+function roundFromLiveState(state) {
+  if (!state || !state.teams || !(state.teams.team1 || []).length) return null;
+  return {
+    date: ymdFromTrackerDate(state.roundDate),
+    team1: state.teams.team1 || [], team2: state.teams.team2 || [],
+    groups: state.groups || [], settings: settingsFromTracker(state.settings),
+    scores: state.scores || {}, notes: [], strokeNotes: [], assumptions: [],
+  };
+}
+function engineFor(r, scoresOverride) {
+  const teams = {
+    team1: r.team1, team2: r.team2,
+    hasOddPlayers: r.team1.length !== r.team2.length,
+    teamWithExtra: r.team1.length === r.team2.length ? null : (r.team1.length > r.team2.length ? "team1" : "team2"),
+  };
+  return createEngine(PARS, teams, scoresOverride || r.scores, engineSettings(r.settings));
+}
+const allPlayers = (r) => [...r.team1, ...r.team2];
+const teamOf = (r, id) => (r.team1.some((p) => p.id === id) ? 1 : r.team2.some((p) => p.id === id) ? 2 : 0);
+const hasAnyScore = (r) => Object.values(r.scores || {}).some((a) => Array.isArray(a) && a.some((v) => v !== null && v !== undefined));
+const completeCount = (r) => allPlayers(r).filter((p) => (r.scores[p.id] || []).every((v) => v !== null && v !== undefined)).length;
+const isComplete = (r) => allPlayers(r).length > 0 && completeCount(r) === allPlayers(r).length;
+
+// ---------- reply formatting (all numbers from the ENGINE) ----------
+function betLabels(r) {
+  return r.settings.bets.map((pl) => pl.map((n) => n + 1).join("/")).join(", ");
+}
+function settlementText(r, heading) {
+  const res = engineFor(r).settle(18);
+  const lines = [heading || `Settlement — Team 1 ${res.t1Bets} bets, Team 2 ${res.t2Bets} bets`];
+  res.rows.forEach((row) => {
+    const label = row.key === "ball" ? row.label.replace(/^Bet \d+: Best /, "").replace(/ balls?$/, "") + " balls" : row.label;
+    lines.push(`${label}: T1 ${row.t1} – T2 ${row.t2}`);
+  });
+  lines.push(`Team 1 ${moneyFmt(res.team1Amt)}/player · Team 2 ${moneyFmt(res.team2Amt)}/player`);
+  return { text: lines.join("\n"), res };
+}
+function standingText(r) {
+  const done = completeCount(r), total = allPlayers(r).length;
+  if (isComplete(r)) return settlementText(r).text + "\nAll cards in — ready to save in the app (I don't save it myself).";
+  const res = engineFor(r).settle(18);
+  return `Running standing (${done}/${total} cards complete): bets T1 ${res.t1Bets} – T2 ${res.t2Bets}, ` +
+    `T1 ${moneyFmt(res.team1Amt)}/player · T2 ${moneyFmt(res.team2Amt)}/player so far.`;
+}
+function setupReplyText(r, dryRun) {
+  const lines = [
+    `${dryRun ? "TEST — would set up" : "Game set up"} for ${r.date}: Team 1 (${r.team1.length}) vs Team 2 (${r.team2.length})`,
+    `Team 1: ${r.team1.map((p) => p.name).join(", ")}`,
+    `Team 2: ${r.team2.map((p) => p.name).join(", ")}`,
+    `Bets ${betLabels(r)} at ${moneyFmt(r.settings.betAmount)}` +
+      `${r.settings.birdieBonus ? ", birdie bonus on" : ", no birdies"}` +
+      `${r.settings.parOrBetterBonus ? ", Par or Better on" : ""}` +
+      `${r.settings.allBalls ? `, All Balls on ${r.settings.allBallsFront} & ${r.settings.allBallsBack}` : ""}`,
+  ];
+  if (r.groups && r.groups.length) {
+    const byId = Object.fromEntries(allPlayers(r).map((p) => [p.id, p.name]));
+    lines.push(r.groups.map((g) => `Group ${g.id}: ${g.playerIds.map((id) => byId[id]).join(", ")}`).join("\n"));
+  }
+  if (r.assumptions && r.assumptions.length) lines.push(`Assumed: ${r.assumptions.join(", ")}`);
+  if (r.strokeNotes && r.strokeNotes.length) lines.push(r.strokeNotes.join("\n"));
+  if (r.notes && r.notes.length) lines.push(`Notes: ${r.notes.join("; ")}`);
+  lines.push(dryRun ? "(Test chat: nothing written to the live app.)" : `App: ${APP_URL}`);
+  return lines.join("\n");
+}
+
+// ---------- setup ----------
+function setupTargetDate(text, todayYmd, savedDates) {
+  let target = todayYmd, explicit = false;
+  if (/\btomorrow\b/i.test(text)) { target = addDays(todayYmd, 1); explicit = true; }
+  else if (/\btoday\b/i.test(text)) { explicit = true; }
+  const iso = text.match(/\b(20\d{2})-(\d{2})-(\d{2})\b/);
+  if (iso) { target = iso[0]; explicit = true; }
+  // A setup posted after today's round is in the books presets tomorrow
+  // (the tracker's one-round-per-day rule), unless a date was explicit.
+  if (!explicit && savedDates && savedDates.includes(target)) target = addDays(target, 1);
+  return target;
+}
+
+// deps: { roster, liveRound, savedDates, todayYmd, dryRun, saveRound(r) }
+// Returns { replies: [text], round } — round non-null when set up.
+async function handleSetup(text, deps) {
+  const parsed = parseSetup(text);
+  const resolved = resolveSetup(parsed, deps.roster);
+  resolved.notes = parsed.notes;
+  if (resolved.problems.length) {
+    return { replies: [`I didn't set that up — fix and repost:\n- ${resolved.problems.join("\n- ")}`], round: null };
+  }
+  const date = setupTargetDate(text, deps.todayYmd, deps.savedDates);
+  if (deps.savedDates && deps.savedDates.includes(date)) {
+    return { replies: [`${date} already has a saved round, so I didn't touch anything. Post it as tomorrow's game if that's the intent.`], round: null };
+  }
+  const live = deps.liveRound;
+  if (live && live.date === date && hasAnyScore(live)) {
+    return { replies: [`There's already a round in progress for ${date} with scores entered, so I didn't overwrite it. Cancel it in the app first if this setup should replace it.`], round: null };
+  }
+  const settings = buildBotSettings(parsed, [resolved.team1.length, resolved.team2.length]);
+  const rosterById = Object.fromEntries(deps.roster.map((p) => [p.id, p]));
+  const round = roundFromSetup(resolved, settings, date, rosterById);
+  const replaced = live && live.date === date && (live.team1.length || live.team2.length);
+  await deps.saveRound(round);
+  const reply = setupReplyText(round, deps.dryRun) +
+    (replaced ? "\n(Replaced the previous scoreless setup for that date.)" : "");
+  return { replies: [reply], round };
+}
+
+// ---------- scorecard photos ----------
+// A scanned row is entered only when it is verified: uniquely matched to
+// a player in today's setup, 18 plausible scores, and every written
+// total on the card (OUT/IN/TOT) ties to the hole scores. Anything else
+// is HELD and named in the reply — never silently entered.
+function verifyScanRow(row, round, roster) {
+  const scores = Array.isArray(row.scores) ? row.scores : [];
+  let player = null, how = null;
+  const inRound = allPlayers(round);
+  if (row.playerId != null) {
+    player = inRound.find((p) => p.id === Number(row.playerId)) || null;
+    if (player) how = "id";
+  }
+  if (!player && row.name) {
+    const m = matchName(row.name, inRound);
+    if (m.player) { player = m.player; how = m.how; }
+    else if (m.ambiguous && m.ambiguous.length) {
+      return { ok: false, name: row.name, reason: `"${row.name}" could be ${m.ambiguous.join(" or ")}` };
+    }
+  }
+  if (!player) return { ok: false, name: row.name || "?", reason: `"${row.name || "?"}" isn't in today's setup` };
+  if (scores.length !== 18 || scores.some((v) => !Number.isInteger(v))) {
+    return { ok: false, player, name: player.name, reason: `${player.name}: couldn't read all 18 holes` };
+  }
+  const overCap = scores.findIndex((v, i) => v < 1 || v > 2 * PARS[i]);
+  if (overCap >= 0) {
+    return { ok: false, player, name: player.name, reason: `${player.name}: hole ${overCap + 1} read as ${scores[overCap]} (over double par)` };
+  }
+  const front = sum(scores.slice(0, 9)), back = sum(scores.slice(9));
+  const ties = [];
+  if (row.out != null) ties.push(["OUT", front, row.out]);
+  if (row.in != null) ties.push(["IN", back, row.in]);
+  if (row.tot != null) ties.push(["TOT", front + back, row.tot]);
+  const bad = ties.filter(([, got, written]) => got !== written);
+  if (bad.length) {
+    return {
+      ok: false, player, name: player.name, scores,
+      reason: `${player.name}: holes add to ${front}/${back} = ${front + back}, card says ${row.out ?? "?"}/${row.in ?? "?"}${row.tot != null ? " = " + row.tot : ""} — held, not entered. Reply "${player.name} " followed by the 18 hole scores as digits to fix it.`,
+    };
+  }
+  if (!ties.length && Array.isArray(row.unsure) && row.unsure.length) {
+    return { ok: false, player, name: player.name, scores, reason: `${player.name}: unsure on hole(s) ${row.unsure.join(", ")} and no written totals to check against — held, not entered.` };
+  }
+  return { ok: true, player, scores, front, back, total: front + back, verifiedByTotals: ties.length > 0 };
+}
+
+// deps: { round, roster, scan(imageUrl) -> {rows}, saveRound(r), dryRun }
+async function handlePhoto(imageUrls, deps) {
+  const round = deps.round;
+  if (!round || !allPlayers(round).length) {
+    return { replies: ["I see a scorecard photo, but no game is set up yet. Post the setup first, then the cards."], round: null };
+  }
+  const entered = [], held = [];
+  for (const url of imageUrls) {
+    let scan;
+    try { scan = await deps.scan(url, round); }
+    catch (e) { held.push(`Couldn't read that photo (${e.message || e}) — try again, closer and flatter.`); continue; }
+    for (const row of scan.rows || []) {
+      const v = verifyScanRow(row, round, deps.roster);
+      if (v.ok) { round.scores[v.player.id] = v.scores.slice(); entered.push(v); }
+      else held.push(v.reason);
+    }
+    if (!(scan.rows || []).length) held.push("Couldn't find any player rows on that photo.");
+  }
+  if (entered.length) await deps.saveRound(round);
+  const lines = [];
+  if (entered.length) {
+    lines.push("Card entered: " + entered.map((v) => `${v.player.name} ${v.front}/${v.back} = ${v.total}`).join(", ") + ".");
+  }
+  if (held.length) lines.push("Held (not entered):\n- " + held.join("\n- "));
+  if (entered.length || held.length) lines.push(standingText(round));
+  return { replies: [lines.join("\n")], round: entered.length ? round : null };
+}
+
+// ---------- corrections ----------
+// "Keith 756464466765556636" or "Keith hole 5 = 6"
+function parseCorrection(text, round) {
+  const t = (text || "").trim();
+  let m = t.match(/^(.+?)\s+(\d{18})$/);
+  if (m) {
+    const match = matchName(m[1], allPlayers(round));
+    if (!match.player) return { error: match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}` : `"${m[1]}" isn't in today's setup` };
+    const scores = m[2].split("").map(Number);
+    const bad = scores.findIndex((v, i) => v < 1 || v > 2 * PARS[i]);
+    if (bad >= 0) return { error: `Hole ${bad + 1} = ${scores[bad]} is over double par — check the string.` };
+    return { player: match.player, scores };
+  }
+  m = t.match(/^(.+?)\s+hole\s*(\d{1,2})\s*(?:=|is|was)?\s*(\d{1,2})$/i);
+  if (m) {
+    const hole = Number(m[2]), val = Number(m[3]);
+    if (hole < 1 || hole > 18) return { error: `Hole ${hole} doesn't exist.` };
+    if (val < 1 || val > 2 * PARS[hole - 1]) return { error: `${val} on hole ${hole} is over double par.` };
+    const match = matchName(m[1], allPlayers(round));
+    if (!match.player) return { error: match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}` : `"${m[1]}" isn't in today's setup` };
+    return { player: match.player, hole, val };
+  }
+  return null;
+}
+async function handleCorrection(text, deps) {
+  const c = parseCorrection(text, deps.round);
+  if (!c) return null;
+  if (c.error) return { replies: [c.error], round: null };
+  const round = deps.round;
+  if (c.scores) round.scores[c.player.id] = c.scores.slice();
+  else {
+    if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
+    round.scores[c.player.id][c.hole - 1] = c.val;
+  }
+  await deps.saveRound(round);
+  const arr = round.scores[c.player.id];
+  const tot = arr.every((v) => v !== null) ? ` ${sum(arr.slice(0, 9))}/${sum(arr.slice(9))} = ${sum(arr)}` : "";
+  return { replies: [`${c.player.name} updated${tot}.\n${standingText(round)}`], round };
+}
+
+// ---------- audit questions (deterministic; ENGINE numbers only) ----------
+// Addressed to the bot when the message starts with bot/scorekeeper/
+// audit/@, OR matches one of the specific question patterns below.
+// Normal chat that matches none of these gets no reply.
+const HELP_TEXT = [
+  "I can answer from the audit trail. Try:",
+  '- "why did we lose the 3/4 bet" (or win)',
+  '- "show hole 14"',
+  '- "birdies"',
+  '- "what does Keith owe" / "what does Keith collect"',
+  '- "standings" or "settlement"',
+  '- "what if Brad hole 5 was 5"',
+  'Corrections: "Keith 756464466765556636" or "Keith hole 5 = 6".',
+].join("\n");
+
+function stripAddress(text) {
+  return (text || "").trim()
+    .replace(/^@\S+\s*/, "")
+    .replace(/^(hey\s+)?(bot|scorekeeper|audit)\b[:,]?\s*/i, "")
+    .trim();
+}
+function isAddressed(text) {
+  const t = (text || "").trim();
+  if (/^(@|bot\b|scorekeeper\b|audit\b)/i.test(t)) return true;
+  return /^(why did|show hole|what does .+ (owe|collect|get)|what if|birdies\??|standings\??|settlement\??|totals\??|help\??)$/i.test(t) ||
+    /^(why did|show hole|what if)\b/i.test(t) ||
+    /^what does .+ (owe|collect|get)\b/i.test(t);
+}
+
+function birdiePts(r, pid) {
+  const arr = r.scores[pid] || [];
+  let pts = 0; const holes = [];
+  arr.forEach((v, i) => { if (v !== null && v !== undefined && PARS[i] - v >= 1) { pts += Math.min(PARS[i] - v, 3); holes.push(i + 1); } });
+  return { pts, holes };
+}
+
+function auditBetText(r, betIdx) {
+  const eng = engineFor(r);
+  const trail = eng.auditTrail().bets[betIdx];
+  if (!trail) return `There's no bet ${betIdx + 1} in this game. Bets are ${betLabels(r)}.`;
+  const label = r.settings.bets[betIdx].map((n) => n + 1).join("/");
+  const lines = [`${label} balls bet (${trail.description}): Team 1 won ${trail.total.t1}, Team 2 won ${trail.total.t2} (front + back, presses included).`];
+  for (const nine of [0, 1]) {
+    const holes = trail.holes.slice(nine * 9, nine * 9 + 9);
+    const played = holes.filter((h) => h.winner !== "void");
+    if (!played.length) { lines.push(`${nine ? "Back" : "Front"}: no holes fielded yet.`); continue; }
+    const seg = played.map((h) => `H${h.hole} ${h.t1}-${h.t2}${h.winner === "tie" ? "=" : h.winner === "team1" ? " T1" : " T2"}`).join(", ");
+    lines.push(`${nine ? "Back" : "Front"} (T1 sum-T2 sum): ${seg}`);
+    // Presses: a press spawned on hole h starts running on h+1.
+    const spawns = [];
+    for (let i = 0; i < holes.length; i++) {
+      const cur = holes[i].presses, next = i + 1 < holes.length ? holes[i + 1].presses : null;
+      if (cur !== null && next !== null && next > cur) spawns.push(`press off H${holes[i].hole}`);
+    }
+    const last = played[played.length - 1];
+    lines.push(`  ${spawns.length ? spawns.join(", ") + "; " : "no presses; "}nine tally T1 ${last.tally[0]} – T2 ${last.tally[1]}.`);
+  }
+  const row = eng.settle(18).rows[betIdx];
+  if (row) lines.push(`Money on this bet: T1 ${moneyFmt(row.team1Amt)}/player · T2 ${moneyFmt(row.team2Amt)}/player.`);
+  return lines.join("\n");
+}
+
+function auditHoleText(r, hole) {
+  const i = hole - 1;
+  const eng = engineFor(r);
+  const lines = [`Hole ${hole} (par ${PARS[i]}):`];
+  for (const [label, team] of [["Team 1", r.team1], ["Team 2", r.team2]]) {
+    lines.push(`${label}: ` + team.map((p) => `${p.name.split(" ")[0]} ${r.scores[p.id]?.[i] ?? "–"}`).join(", "));
+  }
+  const winners = eng.getHoleWinner(hole) || [];
+  r.settings.bets.forEach((pl, bi) => {
+    const trail = eng.auditTrail().bets[bi].holes[i];
+    const label = pl.map((n) => n + 1).join("/");
+    if (!trail || trail.winner === "void") lines.push(`${label} balls: void (a team can't field it yet)`);
+    else lines.push(`${label} balls: T1 ${trail.t1} vs T2 ${trail.t2} — ${trail.winner === "tie" ? "halved" : trail.winner === "team1" ? "Team 1" : "Team 2"}`);
+  });
+  const birds = allPlayers(r).filter((p) => { const v = r.scores[p.id]?.[i]; return v !== null && v !== undefined && v < PARS[i]; })
+    .map((p) => `${p.name} (${r.scores[p.id][i]})`);
+  if (birds.length) lines.push(`Under par: ${birds.join(", ")}`);
+  return lines.join("\n");
+}
+
+function answerQuestion(rawText, r) {
+  const text = stripAddress(rawText).replace(/\?+$/, "").trim();
+  const t = text.toLowerCase().replace(/\?+$/, "").trim();
+  if (!r || !allPlayers(r).length) return "No game is set up yet, so there's nothing to audit. Post the setup first.";
+  if (/^(help|what can you do)$/.test(t)) return HELP_TEXT;
+  let m;
+  if ((m = t.match(/why did (?:we|team ?[12]|they) (?:lose|win) (?:the )?(\d+)\s*[/&-]\s*(\d+) bet/)) ||
+      (m = t.match(/(?:explain|audit) (?:the )?(\d+)\s*[/&-]\s*(\d+) bet/))) {
+    const idx = r.settings.bets.findIndex((pl) => pl.length === 2 && pl[0] + 1 === Number(m[1]) && pl[1] + 1 === Number(m[2]));
+    if (idx < 0) return `There's no ${m[1]}/${m[2]} bet in this game. Bets are ${betLabels(r)}.`;
+    return auditBetText(r, idx);
+  }
+  if ((m = t.match(/show hole (\d{1,2})/)) || (m = t.match(/^hole (\d{1,2})$/))) {
+    const hole = Number(m[1]);
+    if (hole < 1 || hole > 18) return `Hole ${hole} doesn't exist.`;
+    return auditHoleText(r, hole);
+  }
+  if (/^birdies$/.test(t) || /how many birdies/.test(t)) {
+    const res = engineFor(r).settle(18);
+    const row = res.rows.find((x) => x.key === "birdie");
+    const per = allPlayers(r).map((p) => ({ p, ...birdiePts(r, p.id) })).filter((x) => x.pts > 0)
+      .sort((a, b) => b.pts - a.pts)
+      .map((x) => `${x.p.name} ${x.pts} (hole${x.holes.length > 1 ? "s" : ""} ${x.holes.join(", ")})`);
+    return `Birdie points: Team 1 ${row ? row.t1 : 0} – Team 2 ${row ? row.t2 : 0}.` +
+      (per.length ? `\n${per.join("\n")}` : "\nNobody under par yet.");
+  }
+  if ((m = text.match(/^what does (.+?) (owe|collect|get)\b/i))) {
+    const match = matchName(m[1], allPlayers(r));
+    if (!match.player) return match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}.` : `"${m[1]}" isn't in today's setup.`;
+    const res = engineFor(r).settle(18);
+    const amt = res.money[match.player.id] || 0;
+    const team = teamOf(r, match.player.id);
+    const verb = amt > 0 ? `collects ${moneyFmt(amt)}` : amt < 0 ? `owes ${moneyFmt(-amt)}` : "is square";
+    return `${match.player.name} (Team ${team}) ${verb}${isComplete(r) ? "" : " so far"}.\n${settlementText(r).text}`;
+  }
+  if (/^(standings|settlement|totals|score|who'?s winning)$/.test(t)) return standingText(r);
+  if ((m = text.match(/^what if (.+?) hole (\d{1,2}) (?:was|is|=) (\d{1,2})$/i))) {
+    const match = matchName(m[1], allPlayers(r));
+    if (!match.player) return match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}.` : `"${m[1]}" isn't in today's setup.`;
+    const hole = Number(m[2]), val = Number(m[3]);
+    if (hole < 1 || hole > 18) return `Hole ${hole} doesn't exist.`;
+    const before = engineFor(r).settle(18);
+    const scores = JSON.parse(JSON.stringify(r.scores));
+    if (!Array.isArray(scores[match.player.id])) scores[match.player.id] = Array(18).fill(null);
+    const was = scores[match.player.id][hole - 1];
+    scores[match.player.id][hole - 1] = val;
+    const after = engineFor(r, scores).settle(18);
+    return `What if ${match.player.name} hole ${hole} was ${val} (now ${was ?? "blank"}): bets T1 ${before.t1Bets}–${before.t2Bets} → ${after.t1Bets}–${after.t2Bets}; ` +
+      `T1 ${moneyFmt(before.team1Amt)} → ${moneyFmt(after.team1Amt)}/player, T2 ${moneyFmt(before.team2Amt)} → ${moneyFmt(after.team2Amt)}/player. (Nothing changed.)`;
+  }
+  return HELP_TEXT;
+}
+
+// ---------- routing ----------
+// deps: { roster, liveRound, savedDates, todayYmd, dryRun, saveRound,
+//         scan, seenIds:Set }
+// Returns { replies: [text], handled: bool }
+async function handleMessage(msg, deps) {
+  const text = (msg.text || "").trim();
+  const images = (msg.attachments || []).filter((a) => a && a.type === "image" && a.url).map((a) => a.url);
+  if (images.length) {
+    const out = await handlePhoto(images, { ...deps, round: deps.liveRound });
+    return { replies: out.replies, handled: true };
+  }
+  if (!text) return { replies: [], handled: false };
+  if (looksLikeSetup(text)) {
+    const out = await handleSetup(text, deps);
+    return { replies: out.replies, handled: true };
+  }
+  if (deps.liveRound && allPlayers(deps.liveRound).length) {
+    const corr = await handleCorrection(stripAddress(text), { ...deps, round: deps.liveRound });
+    if (corr) return { replies: corr.replies, handled: true };
+  }
+  if (isAddressed(text)) {
+    return { replies: [answerQuestion(text, deps.liveRound)], handled: true };
+  }
+  return { replies: [], handled: false };
+}
+/* === BOT CORE END === */
+
+// ---------- Deno handler: GroupMe callback -> core -> bot reply ----------
+const cors = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } });
+
+// In-memory fallback when groupme_bot_state is not migrated yet. Edge
+// isolates restart, so this is best-effort only; the table is the fix.
+const memSeen = new Set<string>();
+const memTestRounds: Record<string, unknown> = {};
+
+function botIdFor(groupId: string): string | null {
+  const mapRaw = Deno.env.get("GROUPME_BOT_IDS");
+  if (mapRaw) {
+    try {
+      const map = JSON.parse(mapRaw) as Record<string, string>;
+      if (map[groupId]) return map[groupId];
+    } catch { /* fall through */ }
+  }
+  return Deno.env.get("GROUPME_BOT_ID") || null;
+}
+
+async function postReply(groupId: string, text: string) {
+  const botId = botIdFor(groupId);
+  if (!botId) { console.error("No GROUPME_BOT_ID configured; reply dropped:", text.slice(0, 120)); return; }
+  // GroupMe caps bot messages; chunk long audit answers.
+  for (let i = 0; i < text.length; i += 950) {
+    const chunk = text.slice(i, i + 950);
+    const r = await fetch("https://api.groupme.com/v3/bots/post", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bot_id: botId, text: chunk }),
+    });
+    if (!r.ok) console.error("GroupMe bot post failed", r.status, await r.text().catch(() => ""));
+  }
+}
+
+// Same prompt/model as scan-scorecard's default (group card) mode. That
+// function requires a signed-in user, which a GroupMe callback is not,
+// so the call is replicated here against the same OPENAI_API_KEY secret
+// rather than weakening scan-scorecard's auth.
+async function scanCard(imageUrl: string, round: any) {
+  const apiKey = Deno.env.get("OPENAI_API_KEY") ?? Deno.env.get("OpenAI Scorecard Scanning");
+  if (!apiKey) throw new Error("scanning secret missing on server");
+  const targets = [...round.team1, ...round.team2];
+  const roster = targets.map((t: any) => `${t.id}: ${t.name}`).join("; ");
+  const prompt =
+    "You are reading a handwritten golf scorecard photo from Riverbend Country Club. Layout: front 9 holes (1-9) are in the left block, back 9 holes (10-18) in the right block. Each player has one handwritten row with their name at the left and one gross score per hole; names may be first names or nicknames. Par for holes 1-18: " +
+    PARS.join(",") +
+    ". Players in this group (id: name): " + roster +
+    ". Read the hole-by-hole gross scores for every player. A circled number is still the score for that hole. A score written as a fraction like 6/5 means gross 6, net 5 after a stroke - return the NET (lower) number, since strokes are baked into entered scores. The card may also show handwritten OUT (front 9), IN (back 9) and TOT totals per player - read those too when present, exactly as written even if they look wrong. Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written>\", \"scores\": [<18 numbers, front 9 then back 9; null for any hole you cannot read>], \"out\": <number or null>, \"in\": <number or null>, \"tot\": <number or null>, \"unsure\": [<hole numbers 1-18 you are not confident about>]}]}. Include one row per handwritten player row you can see, even if the name is not in the roster.";
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model: "gpt-5.4",
+      response_format: { type: "json_object" },
+      max_completion_tokens: 6000,
+      messages: [{ role: "user", content: [{ type: "text", text: prompt }, { type: "image_url", image_url: { url: imageUrl, detail: "high" } }] }],
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error?.message || "vision request failed");
+  return JSON.parse(data.choices[0].message.content);
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  if (req.method !== "POST") return json({ error: "POST only" }, 405);
+
+  const url = new URL(req.url);
+  const expectedKey = Deno.env.get("GROUPME_CALLBACK_KEY");
+  if (!expectedKey || url.searchParams.get("k") !== expectedKey) {
+    return json({ error: "bad callback key" }, 401);
+  }
+  let msg: any;
+  try { msg = await req.json(); } catch { return json({ error: "invalid JSON" }, 400); }
+
+  const groupId = String(msg.group_id || "");
+  const allow = (Deno.env.get("GROUPME_GROUP_IDS") || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!allow.includes(groupId)) return json({ ok: true, ignored: "group not allowlisted" });
+  if (msg.sender_type === "bot" || msg.sender_type === "system") {
+    return json({ ok: true, ignored: "bot/system sender" });
+  }
+  const dryRunGroups = (Deno.env.get("GROUPME_DRY_RUN_GROUPS") || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const dryRun = dryRunGroups.includes(groupId);
+
+  const supaUrl = Deno.env.get("SUPABASE_URL")!;
+  const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+  if (!supaUrl || !service) return json({ error: "server not configured" }, 500);
+  const admin = createClient(supaUrl, service);
+
+  // Dedupe on GroupMe message id (table-backed when migrated).
+  const msgId = String(msg.id || "");
+  let botState: any = null;
+  try {
+    const { data } = await admin.from("groupme_bot_state").select("*").eq("id", 1).single();
+    botState = data || null;
+  } catch { botState = null; }
+  const seen: string[] = botState?.seen_ids || [];
+  if (msgId && (seen.includes(msgId) || memSeen.has(msgId))) {
+    return json({ ok: true, ignored: "duplicate" });
+  }
+  if (msgId) memSeen.add(msgId);
+
+  const [{ data: prows }, { data: live }, { data: grows }] = await Promise.all([
+    admin.from("players").select("*").order("id"),
+    admin.from("live_round").select("state").eq("id", 1).single(),
+    admin.from("games").select("played_at"),
+  ]);
+  const rosterFull = (prows || []).map((r: any) => rowToPlayer(r));
+  const savedDates = [...new Set((grows || []).map((g: any) => chicagoToday(g.played_at)))];
+
+  let liveRound: any = null;
+  if (dryRun) {
+    liveRound = (botState?.test_rounds && botState.test_rounds[groupId]) || memTestRounds[groupId] || null;
+  } else {
+    liveRound = roundFromLiveState(live?.state);
+  }
+
+  const saveRound = async (round: any) => {
+    if (dryRun) {
+      memTestRounds[groupId] = round;
+      if (botState) {
+        const testRounds = { ...(botState.test_rounds || {}), [groupId]: round };
+        await admin.from("groupme_bot_state").upsert({ id: 1, test_rounds: testRounds, seen_ids: seen, updated_at: new Date().toISOString() });
+      }
+      return;
+    }
+    const now = new Date().toISOString();
+    const { error: e1 } = await admin.from("live_round")
+      .update({ state: liveStateFromRound(round), updated_by: null, updated_at: now }).eq("id", 1);
+    if (e1) throw new Error("live_round write failed: " + e1.message);
+    const { error: e2 } = await admin.from("round_draft")
+      .upsert({ id: 1, entry: draftEntryFromRound(round), updated_at: now });
+    if (e2) throw new Error("round_draft write failed: " + e2.message);
+  };
+
+  let result: any;
+  try {
+    result = await handleMessage(msg, {
+      roster: rosterFull, liveRound, savedDates,
+      todayYmd: chicagoToday(), dryRun, saveRound,
+      scan: scanCard, seenIds: memSeen,
+    });
+  } catch (e) {
+    console.error("groupme-bot handler error", e);
+    await postReply(groupId, `Something broke on my end (${(e as Error).message}). Nothing was changed; try again or set it up in the app.`);
+    return json({ ok: false, error: (e as Error).message }, 500);
+  }
+
+  for (const reply of result.replies || []) await postReply(groupId, reply);
+
+  if (botState && msgId) {
+    const nextSeen = [...seen, msgId].slice(-500);
+    await admin.from("groupme_bot_state").upsert({
+      id: 1, seen_ids: nextSeen,
+      test_rounds: botState.test_rounds || {},
+      updated_at: new Date().toISOString(),
+    }).then(() => {}, () => {});
+  }
+  return json({ ok: true, handled: !!result.handled, dryRun });
+});
