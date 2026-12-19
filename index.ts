@@ -732,6 +732,164 @@ function verifyScanRow(row, round, roster) {
   return { ok: true, player, scores, front, back, total: front + back, verifiedByTotals: ties.length > 0 };
 }
 
+// ---------- upgraded card reading: two halves + verification ----------
+// The vision model call itself is injected (io), so merge/verify/fallback
+// logic is testable offline. io contract:
+//   prepare(imageUrl) -> {front, back, whole} image refs (data URLs), or
+//     throws/null when fetch/crop fails
+//   readHalf(ref, "front"|"back", targets) -> {rows} with 9 scores each
+//   readWhole(ref, targets) -> {rows} with 18 scores (the original pass)
+//   reread(ref, row, targets, discrepancyText) -> {rows} focused re-read
+// Flow: read front/back halves enlarged and merge; any failure falls back
+// to the original single whole-card pass on the GroupMe URL. Rows that
+// would be held (totals don't tie / unsure holes) get ONE focused re-read
+// (max 3 rows), accepted only if it now verifies exactly.
+const nineScores = (a) => Array.from({ length: 9 }, (_, i) => {
+  const v = Array.isArray(a) ? a[i] : null;
+  return typeof v === "number" ? v : null;
+});
+const normScanName = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+function levDist(a, b) {
+  const m = a.length, n = b.length;
+  if (!m) return n; if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) cur.push(Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)));
+    prev = cur;
+  }
+  return prev[n];
+}
+// Stitch front/back half-rows into one row per player. Pairing logic
+// mirrors scan-scorecard's printout merge: score every front/back pairing
+// (exact name, roster id, near-identical name, shared surname), assign
+// greedily best-first, then pair leftovers in sheet order when both
+// halves returned the same row count (one grid, rows line up).
+function mergeHalfRows(frontRows, backRows) {
+  const fRows = frontRows || [], bRows = backRows || [];
+  const pairScore = (fr, br) => {
+    let s = 0;
+    const a = normScanName(fr.name), b = normScanName(br.name);
+    if (a && b) {
+      if (a === b) s = Math.max(s, 100);
+      else {
+        const d = levDist(a, b);
+        if (d <= 1) s = Math.max(s, 82); else if (d <= 2) s = Math.max(s, 72);
+        if ((a.includes(b) || b.includes(a)) && Math.min(a.length, b.length) >= 4) s = Math.max(s, 78);
+        const at = a.split(" "), bt = b.split(" ");
+        const lastA = at[at.length - 1], lastB = bt[bt.length - 1];
+        if (lastA && lastA === lastB) s = Math.max(s, at[0] && bt[0] && at[0][0] === bt[0][0] ? 66 : 45);
+      }
+    }
+    if (fr.playerId != null && br.playerId != null && Number(fr.playerId) === Number(br.playerId)) s = Math.max(s, 90);
+    return s;
+  };
+  const cand = [];
+  fRows.forEach((fr, fi) => bRows.forEach((br, bi) => { const sc = pairScore(fr, br); if (sc >= 55) cand.push([sc, fi, bi]); }));
+  cand.sort((x, y) => y[0] - x[0]);
+  const matchB = new Map(), usedB = new Set();
+  cand.forEach(([, fi, bi]) => { if (!matchB.has(fi) && !usedB.has(bi)) { matchB.set(fi, bi); usedB.add(bi); } });
+  if (fRows.length === bRows.length) {
+    const freeF = fRows.map((_, fi) => fi).filter((fi) => !matchB.has(fi));
+    const freeB = bRows.map((_, bi) => bi).filter((bi) => !usedB.has(bi));
+    freeF.forEach((fi, k) => { if (k < freeB.length) { matchB.set(fi, freeB[k]); usedB.add(freeB[k]); } });
+  }
+  const rows = fRows.map((fr, fi) => {
+    const br = matchB.has(fi) ? bRows[matchB.get(fi)] : undefined;
+    return {
+      playerId: fr.playerId ?? (br ? br.playerId : null),
+      name: fr.name || (br ? br.name : ""),
+      scores: [...nineScores(fr.scores), ...(br ? nineScores(br.scores) : Array(9).fill(null))],
+      out: fr.out ?? null,
+      in: br ? (br.in ?? null) : null,
+      tot: (br && br.tot != null) ? br.tot : (fr.tot ?? null),
+      unsure: [...(fr.unsure || []), ...((br && br.unsure) || [])],
+    };
+  });
+  bRows.forEach((br, bi) => {
+    if (!usedB.has(bi)) {
+      rows.push({ playerId: br.playerId ?? null, name: br.name || "",
+        scores: [...Array(9).fill(null), ...nineScores(br.scores)],
+        out: null, in: br.in ?? null, tot: br.tot ?? null, unsure: br.unsure || [] });
+    }
+  });
+  return rows;
+}
+// Once rows match players, narrow the candidate roster to the setup group
+// those players belong to (the card is one group's card). Falls back to
+// all round players when no group clearly owns the matched rows.
+function narrowTargets(rows, round) {
+  const all = allPlayers(round);
+  if (!round.groups || !round.groups.length) return all;
+  const matchedIds = new Set();
+  for (const row of rows || []) {
+    let p = null;
+    if (row.playerId != null) p = all.find((x) => x.id === Number(row.playerId)) || null;
+    if (!p && row.name) p = matchName(row.name, all).player;
+    if (p) matchedIds.add(p.id);
+  }
+  let best = null, bestHits = 0;
+  for (const g of round.groups) {
+    const hits = g.playerIds.filter((id) => matchedIds.has(id)).length;
+    if (hits > bestHits) { best = g; bestHits = hits; }
+  }
+  if (!best || bestHits < 2) return all;
+  const byId = Object.fromEntries(all.map((p) => [p.id, p]));
+  const targets = best.playerIds.map((id) => byId[id]).filter(Boolean);
+  return targets.length ? targets : all;
+}
+// A row earns a verification re-read only when it is matched to a player
+// and held for a totals mismatch or unsure holes — the cases a careful
+// second look can actually fix. Ambiguous/unknown names stay held as-is.
+function rereadWorthy(v) {
+  return !v.ok && !!v.player && (/holes add to/.test(v.reason || "") || /unsure on hole/.test(v.reason || ""));
+}
+async function verifyHeldRows(rows, round, roster, reread) {
+  const targets = narrowTargets(rows, round);
+  const out = (rows || []).slice();
+  let budget = 3;
+  for (let i = 0; i < out.length && budget > 0; i++) {
+    const v = verifyScanRow(out[i], round, roster);
+    if (!rereadWorthy(v)) continue;
+    budget--;
+    let again = null;
+    try { again = await reread(out[i], targets, v.reason); } catch { again = null; }
+    const candidates = (again && again.rows) || [];
+    // Accept only a re-read of the same player that now verifies exactly.
+    const fixed = candidates.find((r) => {
+      const rv = verifyScanRow(r, round, roster);
+      return rv.ok && rv.player.id === v.player.id;
+    });
+    if (fixed) out[i] = fixed;
+  }
+  return out;
+}
+async function scanCardFlow(imageUrl, round, roster, io) {
+  const targets = allPlayers(round);
+  let rows = null, wholeRef = imageUrl;
+  try {
+    const prep = await io.prepare(imageUrl);
+    if (prep && prep.front && prep.back) {
+      wholeRef = prep.whole || imageUrl;
+      const [front, back] = await Promise.all([
+        io.readHalf(prep.front, "front", targets),
+        io.readHalf(prep.back, "back", targets),
+      ]);
+      const merged = mergeHalfRows(front && front.rows, back && back.rows);
+      if (merged.length) rows = merged;
+    }
+  } catch { rows = null; }
+  if (!rows) {
+    // Fallback: the original single whole-card pass, GroupMe URL as-is.
+    const whole = await io.readWhole(imageUrl, targets);
+    rows = (whole && whole.rows) || [];
+    wholeRef = imageUrl;
+  }
+  rows = await verifyHeldRows(rows, round, roster,
+    (row, narrowed, why) => io.reread(wholeRef, row, narrowed, why));
+  return { rows };
+}
+
 // deps: { round, roster, scan(imageUrl) -> {rows}, saveRound(r), dryRun }
 async function handlePhoto(imageUrls, deps) {
   const round = deps.round;
@@ -741,7 +899,7 @@ async function handlePhoto(imageUrls, deps) {
   const entered = [], held = [];
   for (const url of imageUrls) {
     let scan;
-    try { scan = await deps.scan(url, round); }
+    try { scan = await deps.scan(url, round, deps.roster); }
     catch (e) { held.push(`Couldn't read that photo (${e.message || e}) — try again, closer and flatter.`); continue; }
     for (const row of scan.rows || []) {
       const v = verifyScanRow(row, round, deps.roster);
@@ -1019,20 +1177,17 @@ async function postReply(groupId: string, text: string) {
   }
 }
 
-// Same prompt/model as scan-scorecard's default (group card) mode. That
-// function requires a signed-in user, which a GroupMe callback is not,
-// so the call is replicated here against the same OPENAI_API_KEY secret
-// rather than weakening scan-scorecard's auth.
-async function scanCard(imageUrl: string, round: any) {
-  const apiKey = Deno.env.get("OPENAI_API_KEY") ?? Deno.env.get("OpenAI Scorecard Scanning");
-  if (!apiKey) throw new Error("scanning secret missing on server");
-  const targets = [...round.team1, ...round.team2];
-  const roster = targets.map((t: any) => `${t.id}: ${t.name}`).join("; ");
-  const prompt =
-    "You are reading a handwritten golf scorecard photo from Riverbend Country Club. Layout: front 9 holes (1-9) are in the left block, back 9 holes (10-18) in the right block. Each player has one handwritten row with their name at the left and one gross score per hole; names may be first names or nicknames. Par for holes 1-18: " +
-    PARS.join(",") +
-    ". Players in this group (id: name): " + roster +
-    ". Read the hole-by-hole gross scores for every player. A circled number is still the score for that hole. A score written as a fraction like 6/5 means gross 6, net 5 after a stroke - return the NET (lower) number, since strokes are baked into entered scores. The card may also show handwritten OUT (front 9), IN (back 9) and TOT totals per player - read those too when present, exactly as written even if they look wrong. Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written>\", \"scores\": [<18 numbers, front 9 then back 9; null for any hole you cannot read>], \"out\": <number or null>, \"in\": <number or null>, \"tot\": <number or null>, \"unsure\": [<hole numbers 1-18 you are not confident about>]}]}. Include one row per handwritten player row you can see, even if the name is not in the roster.";
+// Card reading, upgraded Dec 19, 2026 (Jon: bot reads worse than a
+// careful manual read). Same model/prompt family as scan-scorecard, but:
+// fetch the GroupMe image server-side, read front/back halves enlarged
+// (cropped with overlap), merge, then give held rows one focused
+// verification re-read. Merge/verify/fallback logic lives in the BOT
+// CORE (scanCardFlow) with these calls injected; any fetch/crop failure
+// falls back to the original single whole-card pass on the GroupMe URL.
+// scan-scorecard itself requires a signed-in user, which a GroupMe
+// callback is not, so calls are replicated here against the same
+// OPENAI_API_KEY secret rather than weakening scan-scorecard's auth.
+async function visionJson(apiKey: string, prompt: string, imageRef: string) {
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
@@ -1040,12 +1195,76 @@ async function scanCard(imageUrl: string, round: any) {
       model: "gpt-5.4",
       response_format: { type: "json_object" },
       max_completion_tokens: 6000,
-      messages: [{ role: "user", content: [{ type: "text", text: prompt }, { type: "image_url", image_url: { url: imageUrl, detail: "high" } }] }],
+      messages: [{ role: "user", content: [{ type: "text", text: prompt }, { type: "image_url", image_url: { url: imageRef, detail: "high" } }] }],
     }),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data?.error?.message || "vision request failed");
   return JSON.parse(data.choices[0].message.content);
+}
+const cardDesc = (targets: any[]) =>
+  "You are reading a handwritten golf scorecard photo from Riverbend Country Club. Layout: front 9 holes (1-9) are in the left block, back 9 holes (10-18) in the right block. Each player has one handwritten row with their name at the left and one gross score per hole; names may be first names or nicknames. Par for holes 1-18: " +
+  PARS.join(",") +
+  ". Players in this group (id: name): " + targets.map((t: any) => `${t.id}: ${t.name}`).join("; ") +
+  ". A circled number is still the score for that hole. A score written as a fraction like 6/5 means gross 6, net 5 after a stroke - return the NET (lower) number, since strokes are baked into entered scores. Handwritten 6s can look like 4s and 9s like 4s - check each digit against the written totals. ";
+function wholeCardPrompt(targets: any[]) {
+  return cardDesc(targets) +
+    "Read the hole-by-hole gross scores for every player. The card may also show handwritten OUT (front 9), IN (back 9) and TOT totals per player - read those too when present, exactly as written even if they look wrong. CHECK YOUR WORK before answering: for every player, your front-9 scores should add up to the written OUT and your back-9 scores to the written IN; if they do not, look at that row again and fix the digits (but never change the written totals). Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written>\", \"scores\": [<18 numbers, front 9 then back 9; null for any hole you cannot read>], \"out\": <number or null>, \"in\": <number or null>, \"tot\": <number or null>, \"unsure\": [<hole numbers 1-18 you are not confident about>]}]}. Include one row per handwritten player row you can see, even if the name is not in the roster.";
+}
+function halfCardPrompt(targets: any[], half: string) {
+  if (half === "front") {
+    return cardDesc(targets) +
+      "This image is an enlarged crop of the LEFT part of the card. Read ONLY the FRONT 9: holes 1-9, plus the handwritten OUT total after hole 9 if visible. Ignore any back-9 columns that appear at the right edge. For each player return the 9 gross scores for holes 1-9 and 'out' = the written OUT total exactly as written. CHECK YOUR WORK before answering: for every player, your 9 scores should add up to the written OUT; if they do not, look at that row again and fix the digits (but never change the written OUT). Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written>\", \"scores\": [<9 numbers, holes 1-9; null for any hole you cannot read>], \"out\": <number or null>, \"unsure\": [<hole numbers 1-9 you are not confident about>]}]}. Include one row per handwritten player row you can see, in top-to-bottom order, even if the name is not in the roster.";
+  }
+  return cardDesc(targets) +
+    "This image is an enlarged crop of the RIGHT part of the card. Read ONLY the BACK 9: holes 10-18, plus the handwritten IN and TOT totals after hole 18 if visible. Ignore any front-9 columns at the left edge; player names may be partly cut off - match rows by the visible name fragment and top-to-bottom order. For each player return the 9 gross scores for holes 10-18, 'in' = the written IN total and 'tot' = the written TOT total, exactly as written. CHECK YOUR WORK before answering: for every player, your 9 scores should add up to the written IN; if they do not, look at that row again and fix the digits (but never change the written totals). Return ONLY a JSON object, no other text: {\"rows\":[{\"playerId\": <roster id if you can match the name, else null>, \"name\": \"<name as written or fragment>\", \"scores\": [<9 numbers, holes 10-18; null for any hole you cannot read>], \"in\": <number or null>, \"tot\": <number or null>, \"unsure\": [<hole numbers 10-18 you are not confident about>]}]}. Include one row per handwritten player row you can see, in top-to-bottom order, even if the name is not in the roster.";
+}
+function rereadPrompt(targets: any[], row: any, why: string) {
+  return cardDesc(targets) +
+    `Focus on ONE player's row: "${row.name}". A first read of that row was rejected: ${why} Re-read that row's 18 hole scores digit by digit, very carefully - handwritten 6 can look like 4, 9 like 4, 5 like 3. The written OUT/IN/TOT totals are the check: your front-9 scores must add to the written OUT and your back-9 scores to the written IN. If they still do not add up, return your best honest read anyway and mark the doubtful holes unsure - do not force digits to fit. Return ONLY a JSON object, no other text: {"rows":[{"playerId": <roster id if you can match the name, else null>, "name": "<name as written>", "scores": [<18 numbers, front 9 then back 9; null for any hole you cannot read>], "out": <number or null>, "in": <number or null>, "tot": <number or null>, "unsure": [<hole numbers 1-18 you are not confident about>]}]} with exactly one row, for ${row.name} only.`;
+}
+function bytesToDataUrl(bytes: Uint8Array, mime: string) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return `data:${mime};base64,${btoa(bin)}`;
+}
+// Fetch the GroupMe image and crop front/back halves with overlap.
+// Dynamic import keeps the image library off the cold path for every
+// other message type; any failure throws and scanCardFlow falls back
+// to the original URL pass.
+async function prepareCardImage(imageUrl: string) {
+  const res = await fetch(imageUrl);
+  if (!res.ok) throw new Error(`image fetch ${res.status}`);
+  const mime = (res.headers.get("content-type") || "image/jpeg").split(";")[0];
+  if (!/^image\/(jpeg|png|webp)$/.test(mime)) throw new Error(`unsupported image type ${mime}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (!bytes.length || bytes.length > 15_000_000) throw new Error("image size out of range");
+  const { Image } = await import("jsr:@matmen/imagescript@1");
+  const img = await Image.decode(bytes);
+  const w = img.width, h = img.height;
+  if (!w || !h) throw new Error("image decode gave no size");
+  const cropDataUrl = async (x0: number, x1: number) => {
+    const x = Math.floor(w * x0), cw = Math.ceil(w * (x1 - x0));
+    const part = img.clone().crop(x, 0, Math.min(cw, w - x), h);
+    const out = typeof part.encodeJPEG === "function" ? await part.encodeJPEG(88) : await part.encode();
+    return bytesToDataUrl(new Uint8Array(out), "image/jpeg");
+  };
+  // Front: names + holes 1-9 + OUT. Back: overlap into the front block
+  // so hole 10 is never clipped, through IN/TOT.
+  const [front, back] = [await cropDataUrl(0, 0.60), await cropDataUrl(0.42, 1)];
+  return { front, back, whole: bytesToDataUrl(bytes, mime) };
+}
+async function scanCard(imageUrl: string, round: any, roster?: any) {
+  const apiKey = Deno.env.get("OPENAI_API_KEY") ?? Deno.env.get("OpenAI Scorecard Scanning");
+  if (!apiKey) throw new Error("scanning secret missing on server");
+  return scanCardFlow(imageUrl, round, roster || [], {
+    prepare: prepareCardImage,
+    readHalf: (ref: string, half: string, targets: any[]) => visionJson(apiKey, halfCardPrompt(targets, half), ref),
+    readWhole: (ref: string, targets: any[]) => visionJson(apiKey, wholeCardPrompt(targets), ref),
+    reread: (ref: string, row: any, targets: any[], why: string) => visionJson(apiKey, rereadPrompt(targets, row, why), ref),
+  });
 }
 
 Deno.serve(async (req) => {
