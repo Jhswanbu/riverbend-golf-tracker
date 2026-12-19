@@ -1322,9 +1322,13 @@ async function handlePendingAnswer(text, deps) {
   return { replies: [replies.join("\n")], round: roundChanged ? round : null };
 }
 
-// ---------- audit questions (deterministic; ENGINE numbers only) ----------
-// Addressed to the bot when the message starts with bot/scorekeeper/
-// audit/@, OR matches one of the specific question patterns below.
+// ---------- audit questions ----------
+// Deterministic patterns answer first (exact, free). Addressed
+// free-form questions fall through to an LLM layer that may only
+// select/phrase from a fact pack computed here from the ENGINE —
+// it never invents numbers and never writes anything.
+// Addressed = bot @mention (attachment or text), bot/scorekeeper/
+// audit prefix, OR one of the specific question patterns below.
 // Normal chat that matches none of these gets no reply.
 const HELP_TEXT = [
   "I can answer from the audit trail. Try:",
@@ -1334,23 +1338,57 @@ const HELP_TEXT = [
   '- "what does Keith owe" / "what does Keith collect"',
   '- "standings" or "settlement"',
   '- "what if Brad hole 5 was 5"',
+  '- or tag me (@AI Scorekeeper) and ask anything about the round',
   'Corrections: "Keith 756464466765556636", "Sean back 455435656", or "Keith hole 5 = 6".',
 ].join("\n");
 
 function stripAddress(text) {
   return (text || "").trim()
-    .replace(/^@\S+\s*/, "")
+    .replace(/@\s*(?:ai\s+)?scorekeeper\b[:,]?\s*/gi, "")
+    .replace(/@\s*bot\b[:,]?\s*/gi, "")
     .replace(/^(hey\s+)?(bot|scorekeeper|audit)\b[:,]?\s*/i, "")
     .trim();
 }
-function isAddressed(text) {
+// GroupMe mention attachments: [{type:"mentions", user_ids:[...],
+// loci:[[start,length],...]}] into the message text. The bot's own
+// user_id is unknown, so a mention counts only when the mentioned
+// text resembles the bot's name — mentioning another member must
+// never trigger the bot.
+function mentionTexts(msg) {
+  const text = (msg && msg.text) || "";
+  const out = [];
+  for (const a of (msg && msg.attachments) || []) {
+    if (!a || a.type !== "mentions" || !Array.isArray(a.loci)) continue;
+    for (const loc of a.loci) {
+      if (Array.isArray(loc) && loc.length >= 2) out.push(text.substr(loc[0], loc[1]));
+    }
+  }
+  return out;
+}
+function isBotMentionText(s) {
+  const t = String(s || "").toLowerCase().replace(/^@\s*/, "").replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
+  return t === "bot" || t === "ai" || /(^| )(ai )?scorekeeper( |$)/.test(t);
+}
+function hasBotMention(msg) {
+  if (mentionTexts(msg).some(isBotMentionText)) return true;
+  return /@\s*(?:ai\s+)?scorekeeper\b/i.test((msg && msg.text) || "") ||
+    /@\s*bot\b/i.test((msg && msg.text) || "");
+}
+function isAddressed(text, msg) {
   const t = (text || "").trim();
-  if (/^(@|bot\b|scorekeeper\b|audit\b)/i.test(t)) return true;
+  if (hasBotMention(msg || { text })) return true;
+  // A mention attachment naming only other members: addressed to
+  // them, not the bot, even if the words match a pattern.
+  const mentions = mentionTexts(msg || {});
+  if (mentions.length) return false;
+  if (/^@/.test(t)) return false; // @someone-else
+  if (/^(hey\s+)?(bot|scorekeeper|audit)\b/i.test(t)) return true;
   return /^(why did|show hole|what does .+ (owe|collect|get)|what if|birdies\??|standings\??|settlement\??|totals\??|help\??)$/i.test(t) ||
     /^(why did|show hole|what if)\b/i.test(t) ||
     /^what does .+ (owe|collect|get)\b/i.test(t) ||
     /^what did .+ (shoot|score|have)\b/i.test(t) ||
     /^how did .+ do\??$/i.test(t) ||
+    /^who (won|owes|collects|pays)\b/i.test(t) ||
     /^.+['’]s scores?\??$/i.test(t);
 }
 
@@ -1407,7 +1445,9 @@ function auditHoleText(r, hole) {
   return lines.join("\n");
 }
 
-function answerQuestion(rawText, r) {
+// Deterministic audit answers; null = no pattern matched (the LLM
+// layer may try if the message was addressed to the bot).
+function deterministicAnswer(rawText, r) {
   const text = stripAddress(rawText).replace(/\?+$/, "").trim();
   const t = text.toLowerCase().replace(/\?+$/, "").trim();
   if (!r || !allPlayers(r).length) return "No game is set up yet, so there's nothing to audit. Post the setup first.";
@@ -1464,6 +1504,17 @@ function answerQuestion(rawText, r) {
     }
     return `${match.player.name} has ${entered}/18 holes entered so far.\n${shown}`;
   }
+  if (/^who (won|owes|collects|pays)\b/.test(t) && /\b(money|owes|collects|pays|today|round|game)\b/.test(t) &&
+      !/\b(front|back) nine\b/.test(t)) {
+    const res = engineFor(r).settle(18);
+    if (!res.totalNet) return `Nobody — it's square so far. Bets T1 ${res.t1Bets} – T2 ${res.t2Bets}.`;
+    const winTeam = res.totalNet > 0 ? 1 : 2, loseTeam = winTeam === 1 ? 2 : 1;
+    const winAmt = winTeam === 1 ? res.team1Amt : res.team2Amt;
+    const loseAmt = loseTeam === 1 ? res.team1Amt : res.team2Amt;
+    return `Team ${winTeam} ${isComplete(r) ? "won" : "is winning"} the money: each Team ${winTeam} player collects ${moneyFmt(winAmt)}, ` +
+      `each Team ${loseTeam} player owes ${moneyFmt(-loseAmt)}${isComplete(r) ? "" : " so far"} ` +
+      `(bets T1 ${res.t1Bets} – T2 ${res.t2Bets}). Everyone on a team gets/pays the same.`;
+  }
   if (/^(standings|settlement|totals|score|who'?s winning)$/.test(t)) return standingText(r);
   if ((m = text.match(/^what if (.+?) hole (\d{1,2}) (?:was|is|=) (\d{1,2})$/i))) {
     const match = matchName(m[1], allPlayers(r));
@@ -1479,12 +1530,151 @@ function answerQuestion(rawText, r) {
     return `What if ${match.player.name} hole ${hole} was ${val} (now ${was ?? "blank"}): bets T1 ${before.t1Bets}–${before.t2Bets} → ${after.t1Bets}–${after.t2Bets}; ` +
       `T1 ${moneyFmt(before.team1Amt)} → ${moneyFmt(after.team1Amt)}/player, T2 ${moneyFmt(before.team2Amt)} → ${moneyFmt(after.team2Amt)}/player. (Nothing changed.)`;
   }
-  return HELP_TEXT;
+  return null;
+}
+function answerQuestion(rawText, r) {
+  return deterministicAnswer(rawText, r) ?? HELP_TEXT;
+}
+
+// ---------- LLM question layer (addressed free-form only) ----------
+// The model gets ONLY this fact pack, computed deterministically
+// from the ENGINE/auditTrail, and may select/phrase from it. It
+// cannot write anything; corrections/setup/photos route first.
+function settleSummary(res) {
+  return {
+    team1Bets: res.t1Bets, team2Bets: res.t2Bets,
+    team1PerPlayer: res.team1Amt, team2PerPlayer: res.team2Amt,
+    rows: res.rows.map((row) => ({
+      label: row.label, team1: row.t1, team2: row.t2, net: row.net,
+      team1Amt: row.team1Amt, team2Amt: row.team2Amt,
+    })),
+  };
+}
+function buildFactPack(r) {
+  const eng = engineFor(r);
+  const res = eng.settle(18);
+  const trail = eng.auditTrail();
+  const groupOf = {};
+  (r.groups || []).forEach((g) => (g.playerIds || []).forEach((id) => { groupOf[id] = g.id; }));
+  // Back nine standalone: presses reset at hole 10 anyway, so an
+  // engine over back-nine scores only settles that nine on its own.
+  const backScores = {};
+  allPlayers(r).forEach((p) => {
+    const a = r.scores[p.id] || [];
+    backScores[p.id] = Array.from({ length: 18 }, (_, i) => (i < 9 ? null : (a[i] ?? null)));
+  });
+  const players = allPlayers(r).map((p) => {
+    const a = Array.from({ length: 18 }, (_, i) => r.scores[p.id]?.[i] ?? null);
+    const entered = a.filter((v) => v !== null);
+    const front = a.slice(0, 9), back = a.slice(9);
+    const b = birdiePts(r, p.id);
+    return {
+      name: p.name, team: teamOf(r, p.id), group: groupOf[p.id] || null, tee: p.tees || null,
+      scores: a, holesEntered: entered.length,
+      front: front.every((v) => v !== null) ? sum(front) : null,
+      back: back.every((v) => v !== null) ? sum(back) : null,
+      total: entered.length === 18 ? sum(a) : null,
+      birdiePoints: b.pts, birdieHoles: b.holes,
+      money: res.money[p.id] ?? 0,
+    };
+  });
+  const birdRow = res.rows.find((x) => x.key === "birdie");
+  const holes = PARS.map((par, i) => ({
+    hole: i + 1, par,
+    underPar: players.filter((p) => p.scores[i] !== null && p.scores[i] < par)
+      .map((p) => `${p.name} ${p.scores[i]}`),
+    bets: trail.bets.map((bt, bi) => {
+      const h = bt.holes[i];
+      return {
+        bet: r.settings.bets[bi].map((n) => n + 1).join("/"),
+        team1BallSum: h.t1, team2BallSum: h.t2, winner: h.winner,
+        pressesRunning: h.presses, nineTally: h.tally,
+      };
+    }),
+  }));
+  const betAudit = trail.bets.map((bt, bi) => {
+    const spawns = [];
+    for (let nine = 0; nine < 2; nine++) {
+      const hs = bt.holes.slice(nine * 9, nine * 9 + 9);
+      for (let i = 0; i + 1 < hs.length; i++) {
+        if (hs[i].presses !== null && hs[i + 1].presses !== null && hs[i + 1].presses > hs[i].presses) {
+          spawns.push(hs[i].hole);
+        }
+      }
+    }
+    return {
+      bet: r.settings.bets[bi].map((n) => n + 1).join("/"),
+      description: bt.description,
+      total: bt.total, pressSpawnedAfterHoles: spawns,
+    };
+  });
+  const facts = {
+    date: r.date, complete: isComplete(r),
+    cardsComplete: `${completeCount(r)}/${allPlayers(r).length}`,
+    pars: PARS.slice(),
+    settings: {
+      betAmount: r.settings.betAmount, bets: betLabels(r),
+      birdieBonus: !!r.settings.birdieBonus,
+      parOrBetterBonus: !!r.settings.parOrBetterBonus,
+      allBalls: !!r.settings.allBalls,
+      ...(r.settings.allBalls
+        ? { allBallsHoles: [r.settings.allBallsFront, r.settings.allBallsBack] } : {}),
+      note: "Nassau ball bets per nine with automatic two-down presses; losing team pays betAmount per net bet each, winners split the pot. Birdie bonus: 1 point per stroke under par (max 3/hole), each point is a bet.",
+    },
+    teams: { team1: r.team1.map((p) => p.name), team2: r.team2.map((p) => p.name) },
+    groups: (r.groups || []).map((g) => ({
+      group: g.id,
+      players: (g.playerIds || []).map((id) => allPlayers(r).find((p) => p.id === id)?.name).filter(Boolean),
+    })),
+    settlement: settleSummary(res),
+    frontNine: settleSummary(eng.settle(9)),
+    backNineStandalone: settleSummary(engineFor(r, backScores).settle(18)),
+    birdies: {
+      team1Points: birdRow ? birdRow.t1 : 0, team2Points: birdRow ? birdRow.t2 : 0,
+      byPlayer: players.filter((p) => p.birdiePoints > 0)
+        .map((p) => ({ name: p.name, team: p.team, points: p.birdiePoints, holes: p.birdieHoles })),
+    },
+    players, holes, betAudit,
+  };
+  // Cap size: drop per-hole bet detail first, then hole rows.
+  if (JSON.stringify(facts).length > 24000) {
+    facts.holes = facts.holes.map((h) => ({ hole: h.hole, par: h.par, underPar: h.underPar }));
+  }
+  if (JSON.stringify(facts).length > 24000) delete facts.holes;
+  return facts;
+}
+function llmQuestionPrompt(question, facts) {
+  return [
+    "You are the AI Scorekeeper bot in a golf group's GroupMe chat, answering a question about today's round.",
+    "Answer ONLY from the FACTS JSON below. Every number, name, and result in your answer must come from those facts — never invent, estimate, or recompute with outside knowledge. Simple comparisons of facts (highest, lowest, difference) are fine.",
+    "If the facts do not contain the answer, say so plainly in one sentence and suggest what you can answer (settlement, bets, birdies, scores, hole results).",
+    "Money: positive money = collects, negative = owes. Everyone on a team collects/owes the same per-player amount.",
+    "Scores may be incomplete (null = not entered); say \"so far\" when the round is not complete.",
+    "Style: short chat answer, 1-4 sentences, plain text, no markdown, no tables, no bullet lists unless listing players. Dollar amounts like $18.18.",
+    "",
+    `QUESTION: ${question}`,
+    "",
+    `FACTS: ${JSON.stringify(facts)}`,
+  ].join("\n");
+}
+async function llmAnswer(text, r, deps) {
+  if (!r || !allPlayers(r).length || !deps || typeof deps.askLlm !== "function") return null;
+  const question = stripAddress(text);
+  if (!question) return null;
+  try {
+    const out = await deps.askLlm(llmQuestionPrompt(question, buildFactPack(r)), deps.llmTimeoutMs || 30_000);
+    const clean = String(out || "").trim().replace(/\n{3,}/g, "\n\n");
+    return clean ? clean.slice(0, 1400) : null;
+  } catch (e) {
+    console.error("groupme-bot llm question failed", e && e.message);
+    return null;
+  }
 }
 
 // ---------- routing ----------
 // deps: { roster, liveRound, savedDates, todayYmd, dryRun, saveRound,
-//         scan, seenIds:Set }
+//         scan, seenIds:Set, pending, savePending,
+//         askLlm?: (prompt, timeoutMs) => Promise<string> }
 // Returns { replies: [text], handled: bool }
 async function handleMessage(msg, deps) {
   const text = (msg.text || "").trim();
@@ -1504,8 +1694,11 @@ async function handleMessage(msg, deps) {
     const corr = await handleCorrection(stripAddress(text), { ...deps, round: deps.liveRound });
     if (corr) return { replies: corr.replies, handled: true };
   }
-  if (isAddressed(text)) {
-    return { replies: [answerQuestion(text, deps.liveRound)], handled: true };
+  if (isAddressed(text, msg)) {
+    const det = deterministicAnswer(text, deps.liveRound);
+    if (det) return { replies: [det], handled: true };
+    const llm = await llmAnswer(text, deps.liveRound, deps);
+    return { replies: [llm || HELP_TEXT], handled: true };
   }
   return { replies: [], handled: false };
 }
@@ -1686,6 +1879,27 @@ async function claudeVisionJson(apiKey: string, prompt: string, imageUrl: string
   if (start < 0 || end <= start) throw new Error("claude vision returned no JSON");
   return JSON.parse(text.slice(start, end + 1));
 }
+// Addressed free-form audit questions: Muse phrases an answer from
+// the deterministic fact pack only (see llmQuestionPrompt). Read-only.
+async function claudeText(apiKey: string, prompt: string, timeoutMs?: number) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    signal: AbortSignal.timeout(timeoutMs || 30_000),
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: "claude-sonnet-5-5",
+      max_tokens: 700,
+      messages: [{ role: "user", content: [{ type: "text", text: prompt }] }],
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error?.message || "claude question request failed");
+  return (data.content || []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
+}
 async function scanCard(imageUrl: string, round: any, roster?: any) {
   const apiKey = Deno.env.get("OPENAI_API_KEY") ?? Deno.env.get("OpenAI Scorecard Scanning");
   if (!apiKey) throw new Error("scanning secret missing on server");
@@ -1800,11 +2014,16 @@ Deno.serve(async (req) => {
 
   let result: any;
   try {
+    const anthropicKey = Deno.env.get("ANTHROPIC_API_KEY");
     result = await handleMessage(msg, {
       roster: rosterFull, liveRound, savedDates,
       todayYmd: chicagoToday(), dryRun, saveRound,
       pending, savePending,
       scan: scanCard, seenIds: memSeen,
+      // No key = no LLM layer; addressed free-form gets HELP_TEXT.
+      askLlm: anthropicKey
+        ? (prompt: string, timeoutMs: number) => claudeText(anthropicKey, prompt, timeoutMs)
+        : undefined,
     });
   } catch (e) {
     console.error("groupme-bot handler error", e);
