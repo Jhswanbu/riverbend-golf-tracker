@@ -1100,33 +1100,59 @@ async function handlePhoto(imageUrls, deps) {
 }
 
 // ---------- corrections ----------
-// "Keith 756464466765556636" or "Keith hole 5 = 6"
+// "Keith 756464466765556636", "Keith hole 5 = 6", and natural
+// variants: "Jay Childs score should be 765676566556546557. Do not
+// hold", "Jay scores are <digits>", "<name> <digits> enter anyway",
+// "Sean back nine should be <9 digits> force". A human typing a
+// named full-18 string is authoritative (see handlePendingAnswer):
+// card written totals may be gross where the typed string is net
+// (stroke holes), so totals never veto it.
+const FORCE_RE = /\b(?:do\s*n['’]?t\s+hold|do\s+not\s+hold|enter\s+(?:it\s+)?anyway|enter\s+it|force(?:\s+it)?|override)\b/i;
 function parseCorrection(text, round) {
-  const t = (text || "").trim();
-  let m = t.match(/^(.+?)\s+(\d{18})$/);
-  if (m) {
-    const match = matchName(m[1], allPlayers(round));
-    if (!match.player) return { error: match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}` : `"${m[1]}" isn't in today's setup` };
-    const scores = m[2].split("").map(Number);
+  let t = (text || "").trim();
+  const force = FORCE_RE.test(t);
+  if (force) {
+    t = t.replace(new RegExp(FORCE_RE.source, "gi"), " ")
+      .replace(/\s+/g, " ").replace(/[\s.!,:;]+$/, "").trim();
+  }
+  t = t.replace(/^(?:please\s+)?(?:enter|force|override)\s+/i, "")
+    .replace(/[.!]+$/, "").trim();
+  const nameError = (raw) => {
+    const match = matchName(raw, allPlayers(round));
+    return match.player ? match
+      : { error: match.ambiguous?.length ? `"${raw}" could be ${match.ambiguous.join(" or ")}` : `"${raw}" isn't in today's setup` };
+  };
+  const fullScores = (rawName, digits) => {
+    const match = nameError(rawName);
+    if (!match.player) return match;
+    const scores = digits.split("").map(Number);
     const bad = scores.findIndex((v, i) => v < 1 || v > 2 * PARS[i]);
     if (bad >= 0) return { error: `Hole ${bad + 1} = ${scores[bad]} is over double par — check the string.` };
-    return { player: match.player, scores };
-  }
-  m = t.match(/^(.+?)\s+(front|back)(?:\s+nine)?\s*[:=]?\s*(\d{9})$/i);
-  if (m) {
-    const match = matchName(m[1], allPlayers(round));
-    if (!match.player) return { error: match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}` : `"${m[1]}" isn't in today's setup` };
-    const offset = /^back$/i.test(m[2]) ? 9 : 0;
-    const scores = m[3].split("").map(Number);
+    return { player: match.player, scores, force };
+  };
+  const nineScores = (rawName, which, digits) => {
+    const match = nameError(rawName);
+    if (!match.player) return match;
+    const offset = /^back$/i.test(which) ? 9 : 0;
+    const scores = digits.split("").map(Number);
     const bad = scores.findIndex((v, i) => v < 1 || v > 2 * PARS[offset + i]);
     if (bad >= 0) return { error: `Hole ${offset + bad + 1} = ${scores[bad]} is over double par — check the string.` };
-    return { player: match.player, scores, offset };
-  }
+    return { player: match.player, scores, offset, force };
+  };
+  let m;
+  // Named full 18, plain or with filler: "Jay <digits>",
+  // "Jay Childs score should be <digits>", "Jay's scores are <digits>".
+  m = t.match(/^(.+?)(?:['’]s)?\s+(?:scores?\s+)?(?:should\s+be|is|are|was|were|:|=)?\s*(\d{18})$/i);
+  if (m) return fullScores(m[1], m[2]);
+  // Front/back nine, plain or filler: "Sean back 455435656",
+  // "Sean back nine should be 455435656", "Sean's front scores are ...".
+  m = t.match(/^(.+?)(?:['’]s)?\s+(?:scores?\s+)?(front|back)(?:\s+nine)?(?:\s+scores?)?\s*(?:should\s+be|is|are|was|were|:|=)?\s*(\d{9})$/i);
+  if (m) return nineScores(m[1], m[2], m[3]);
   m = t.match(/^(.+?)\s+(\d{9})$/);
   if (m && matchName(m[1], allPlayers(round)).player) {
     return { error: `Is that ${m[1]}'s front or back nine? Reply "${m[1]} back ${m[2]}" or "${m[1]} front ${m[2]}".` };
   }
-  m = t.match(/^(.+?)\s+(\d{10,17}|\d{19,})$/);
+  m = t.match(/^(.+?)(?:['’]s)?\s+(?:scores?\s+)?(?:should\s+be|is|are|was|were|:|=)?\s*(\d{10,17}|\d{19,})$/i);
   if (m && matchName(m[1], allPlayers(round)).player) {
     return { error: `That string has ${m[2].length} digits — I need 18 (one per hole), or 9 with "front"/"back".` };
   }
@@ -1137,7 +1163,7 @@ function parseCorrection(text, round) {
     const hole = Number(m[2]), val = Number(m[3]);
     if (hole < 1 || hole > 18) return { error: `Hole ${hole} doesn't exist.` };
     if (val < 1 || val > 2 * PARS[hole - 1]) return { error: `${val} on hole ${hole} is over double par.` };
-    return { player: match.player, hole, val };
+    return { player: match.player, hole, val, force };
   }
   return null;
 }
@@ -1148,10 +1174,13 @@ async function handleCorrection(text, deps) {
   const round = deps.round;
   const out = [];
   let changed = false;
+  // Held-row card totals, captured before applying: a named full-18
+  // string enters even when it differs from the card (gross vs net).
+  const heldById = new Map((deps.pending || []).map((p) => [p.playerId, p]));
   for (const c of parsed) {
     if (!c) continue;
     if (c.error) { out.push(c.error); continue; }
-    if (c.scores && !c.offset) round.scores[c.player.id] = c.scores.slice();
+    if (c.scores && c.scores.length === 18) round.scores[c.player.id] = c.scores.slice();
     else if (c.scores) {
       if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
       c.scores.forEach((v, i) => { round.scores[c.player.id][c.offset + i] = v; });
@@ -1161,8 +1190,14 @@ async function handleCorrection(text, deps) {
     }
     changed = true;
     const arr = round.scores[c.player.id];
-    const tot = arr.every((v) => v !== null) ? ` ${sum(arr.slice(0, 9))}/${sum(arr.slice(9))} = ${sum(arr)}` : "";
-    out.push(`${c.player.name} updated${tot}.`);
+    const complete = arr.every((v) => v !== null);
+    const tot = complete ? ` ${sum(arr.slice(0, 9))}/${sum(arr.slice(9))} = ${sum(arr)}` : "";
+    const held = heldById.get(c.player.id);
+    const tie = held && complete ? pendingTies(held, arr) : null;
+    if (tie && tie.bad.length) {
+      out.push(`${c.player.name} entered${tot} — card totals differed (${tie.bad.join("; ")}); ` +
+        `entered as typed anyway (card totals may be gross).`);
+    } else out.push(`${c.player.name} updated${tot}.`);
   }
   if (changed) await deps.saveRound(round);
   if (changed) {
@@ -1178,6 +1213,21 @@ async function handleCorrection(text, deps) {
     out.push(standingText(round));
   }
   return { replies: [out.join("\n")], round: changed ? round : null };
+}
+
+// "Card says 54 49", "Jay Childs card says 54 front 49 back",
+// "card totals are 54/49", "card says front 54 back 49". Only
+// meaningful while a row is held: updates the held card totals.
+function parseCardTotals(text) {
+  const t = (text || "").trim().replace(/[.!]+$/, "");
+  let m = t.match(/^(?:(.+?)\s+)?(?:the\s+)?card(?:\s+totals?)?\s+(?:says|say|is|are|shows?|:|=)?\s*(?:front|out)\s*(\d{1,3})\s*(?:,|and|\s)\s*(?:back|in)\s*(\d{1,3})$/i);
+  if (!m) m = t.match(/^(?:(.+?)\s+)?(?:the\s+)?card(?:\s+totals?)?\s+(?:says|say|is|are|shows?|:|=)?\s*(\d{1,3})\s*(?:front|out)?\s*(?:\/|,|and|\s)\s*(\d{1,3})\s*(?:back|in)?$/i);
+  if (!m) return null;
+  const out = Number(m[2]), inn = Number(m[3]);
+  if (out < 25 || out > 80 || inn < 25 || inn > 80) return null;
+  let name = (m[1] || "").trim().replace(/['’]s$/, "");
+  if (/^the$/i.test(name)) name = "";
+  return { name: name || null, out, in: inn };
 }
 
 // Answer to a pending held-row question. Runs BEFORE generic
@@ -1200,19 +1250,38 @@ async function handlePendingAnswer(text, deps) {
   const replies = [];
   let handled = false, roundChanged = false, pendingChanged = false;
 
+  const cardTotalsText = (p) =>
+    `${p.out ?? "?"}/${p.in ?? "?"}${p.tot != null ? " = " + p.tot : ""}`;
+  const enterPending = (p, scores, note) => {
+    round.scores[p.playerId] = scores.slice(); roundChanged = true;
+    const i = deps.pending.indexOf(p);
+    if (i >= 0) deps.pending.splice(i, 1);
+    pendingChanged = true;
+    replies.push(note);
+  };
+  // A named full-18 string typed by a human is authoritative: it
+  // enters even when the card's written totals differ (they may be
+  // gross where the string is net, e.g. stroke holes). The reply
+  // names the difference so it is never silent.
+  const enterAuthoritative = (p, scores) => {
+    const t = pendingTies(p, scores);
+    if (!t.bad.length) {
+      enterPending(p, scores, `${p.name} confirmed ${t.front}/${t.back} = ${t.total} — entered.`);
+    } else {
+      enterPending(p, scores,
+        `${p.name} entered ${t.front}/${t.back} = ${t.total} — card totals said ${cardTotalsText(p)} ` +
+        `(${t.bad.join("; ")}); entered as typed anyway (card totals may be gross).`);
+    }
+  };
   const finishEntry = async (p, scores) => {
     const t = pendingTies(p, scores);
     if (t.bad.length) {
       p.scores = scores.slice(); pendingChanged = true;
       replies.push(`That gives ${p.name} ${t.front}/${t.back} = ${t.total}, but it doesn't tie to the card (${t.bad.join("; ")}) — still held. ` +
-        `Check the hole scores again, or reply "${p.name} " followed by the full 18 digits.`);
+        `Check the hole scores again, or reply "${p.name} ${scores.join("")}" to enter it anyway (card totals may be gross).`);
       return;
     }
-    round.scores[p.playerId] = scores.slice(); roundChanged = true;
-    const i = deps.pending.indexOf(p);
-    if (i >= 0) deps.pending.splice(i, 1);
-    pendingChanged = true;
-    replies.push(`${p.name} confirmed ${t.front}/${t.back} = ${t.total} — entered.`);
+    enterPending(p, scores, `${p.name} confirmed ${t.front}/${t.back} = ${t.total} — entered.`);
   };
   const applyAnswers = async (p, pairs) => {
     for (const [hole, val] of pairs) {
@@ -1233,14 +1302,60 @@ async function handlePendingAnswer(text, deps) {
   };
 
   for (const line of lines) {
-    // Full correction forms naming a pending player resolve through
-    // the tie check (front/back nine fill the candidate row).
+    // "Card says 54 49" / "Jay Childs card says 54 front 49 back":
+    // update the held card totals and re-check the candidate. Never
+    // falls through to the LLM while a row is held.
+    const card = parseCardTotals(line);
+    if (card) {
+      let p = null;
+      if (card.name) {
+        const m = matchName(card.name, allPlayers(round));
+        if (m.player) p = deps.pending.find((x) => x.playerId === m.player.id) || null;
+        if (!p) {
+          handled = true;
+          replies.push(m.player
+            ? `${m.player.name} isn't held right now, so there's no card total to update.`
+            : m.ambiguous?.length
+              ? `"${card.name}" could be ${m.ambiguous.join(" or ")}.`
+              : `"${card.name}" isn't in today's setup.`);
+          continue;
+        }
+      } else if (deps.pending.length === 1) p = deps.pending[0];
+      else {
+        handled = true;
+        replies.push(`Which player's card — ${deps.pending.map((x) => x.name).join(" or ")}? ` +
+          `Reply like "${deps.pending[0].name} card says ${card.out} ${card.in}".`);
+        continue;
+      }
+      handled = true;
+      p.out = card.out; p.in = card.in; p.tot = card.out + card.in;
+      pendingChanged = true;
+      const t = pendingTies(p, p.scores);
+      if (!t.bad.length) {
+        enterPending(p, p.scores,
+          `Card totals updated to ${card.out}/${card.in} = ${card.out + card.in} — ` +
+          `${p.name} confirmed ${t.front}/${t.back} = ${t.total} — entered.`);
+      } else {
+        const diff = Math.abs(t.total - p.tot);
+        replies.push(`Card totals for ${p.name} updated to ${card.out}/${card.in} = ${p.tot}, ` +
+          `but the held scores add to ${t.front}/${t.back} = ${t.total} (${t.bad.join("; ")}) — still held.` +
+          (diff > 0 && diff <= 2
+            ? ` That's a ${diff}-stroke difference, like net scores against gross card totals (stroke hole).`
+            : "") +
+          ` Reply "${p.name} ${p.scores.join("")}" to enter those scores anyway (card totals may be gross), ` +
+          `or send the corrected 18 digits.`);
+      }
+      continue;
+    }
+    // Full correction forms naming a pending player: a named full-18
+    // string always enters (authoritative); front/back nine fills
+    // the candidate row and tie-checks, unless forced.
     const corr = parseCorrection(line, round);
     if (corr && !corr.error && corr.player) {
       const p = deps.pending.find((x) => x.playerId === corr.player.id);
       if (p) {
         handled = true;
-        if (corr.scores && !corr.offset) await finishEntry(p, corr.scores);
+        if (corr.scores && corr.scores.length === 18) enterAuthoritative(p, corr.scores);
         else if (corr.scores) {
           const scores = p.scores.slice();
           corr.scores.forEach((v, i) => { scores[corr.offset + i] = v; });
@@ -1248,7 +1363,8 @@ async function handlePendingAnswer(text, deps) {
             if (q.hole > corr.offset && q.hole <= corr.offset + 9) p.answered[q.hole] = scores[q.hole - 1];
           });
           pendingChanged = true;
-          if (pendingRemaining(p).length) {
+          if (corr.force) enterAuthoritative(p, scores);
+          else if (pendingRemaining(p).length) {
             p.scores = scores;
             replies.push(`Got it. ${pendingQuestionText(p)}`);
           } else await finishEntry(p, scores);
@@ -1339,7 +1455,7 @@ const HELP_TEXT = [
   '- "standings" or "settlement"',
   '- "what if Brad hole 5 was 5"',
   '- or tag me (@AI) and ask anything about the round',
-  'Corrections: "Keith 756464466765556636", "Sean back 455435656", or "Keith hole 5 = 6".',
+  'Corrections: "Keith 756464466765556636" (a named 18-digit string always enters, even if card totals differ), "Sean back 455435656", or "Keith hole 5 = 6".',
 ].join("\n");
 
 function stripAddress(text) {
@@ -1650,6 +1766,7 @@ function llmQuestionPrompt(question, facts) {
     "You are the AI Scorekeeper bot in a golf group's GroupMe chat, answering a question about today's round.",
     "Answer ONLY from the FACTS JSON below. Every number, name, and result in your answer must come from those facts — never invent, estimate, or recompute with outside knowledge. Simple comparisons of facts (highest, lowest, difference) are fine.",
     "If the facts do not contain the answer, say so plainly in one sentence and suggest what you can answer (settlement, bets, birdies, scores, hole results).",
+    "If the QUESTION is actually an instruction to enter, correct, or override a score (not a question), never claim you cannot enter scores. Reply with the exact format that enters it, using the name and digits from the question when present: Reply \"Name <18 digits>\" and it will be entered as typed, even if the card totals differ (they may be gross). Example: Reply \"Jay Childs 765676566556546557\" to enter it anyway.",
     "Money: positive money = collects, negative = owes. Everyone on a team collects/owes the same per-player amount.",
     "Scores may be incomplete (null = not entered); say \"so far\" when the round is not complete.",
     "Style: short chat answer, 1-4 sentences, plain text, no markdown, no tables, no bullet lists unless listing players. Dollar amounts like $18.18.",
