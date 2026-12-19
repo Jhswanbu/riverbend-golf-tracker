@@ -681,6 +681,11 @@ async function handleSetup(text, deps) {
   const round = roundFromSetup(resolved, settings, date, rosterById);
   const replaced = live && live.date === date && (live.team1.length || live.team2.length);
   await deps.saveRound(round);
+  // New setup: any pending held-row questions belong to the old round.
+  if (Array.isArray(deps.pending) && deps.pending.length) {
+    deps.pending.length = 0;
+    if (deps.savePending) await deps.savePending(deps.pending);
+  }
   const reply = setupReplyText(round, deps.dryRun) +
     (replaced ? "\n(Replaced the previous scoreless setup for that date.)" : "");
   return { replies: [reply], round };
@@ -717,9 +722,13 @@ function verifyScanRow(row, round, roster) {
   const front = sum(scores.slice(0, 9)), back = sum(scores.slice(9));
   if (Array.isArray(row.readerDisagreement) && row.readerDisagreement.length) {
     const holes = row.readerDisagreement.map((d) => `hole ${d.hole} (${d.gpt} vs ${d.Muse})`).join(", ");
+    const ask = row.readerDisagreement.map((d, i) =>
+      `${i ? "And" : "What did he have on"} hole ${d.hole}? (readers saw ${d.gpt} and ${d.Muse})`).join(" ");
+    const example = row.readerDisagreement.map((d) => d.Muse).join(" and ");
     return {
       ok: false, player, name: player.name, scores,
-      reason: `${player.name}: readers disagree on ${holes} — held, not entered. Reply "${player.name} " followed by the 18 hole scores as digits to fix it.`,
+      reason: `${player.name}: readers disagree on ${holes} — held, not entered. ${ask} ` +
+        `Reply like "${example}", "hole ${row.readerDisagreement[0].hole} = ${row.readerDisagreement[0].Muse}", or the full 18 digits.`,
     };
   }
   const ties = [];
@@ -730,11 +739,14 @@ function verifyScanRow(row, round, roster) {
   if (bad.length) {
     return {
       ok: false, player, name: player.name, scores,
-      reason: `${player.name}: holes add to ${front}/${back} = ${front + back}, card says ${row.out ?? "?"}/${row.in ?? "?"}${row.tot != null ? " = " + row.tot : ""} — held, not entered. Reply "${player.name} " followed by the 18 hole scores as digits to fix it.`,
+      reason: `${player.name}: holes add to ${front}/${back} = ${front + back}, card says ${row.out ?? "?"}/${row.in ?? "?"}${row.tot != null ? " = " + row.tot : ""} — held, not entered. ` +
+        `Reply "${player.name} front <9 digits>", "${player.name} back <9 digits>", or "${player.name} " followed by the full 18 digits.`,
     };
   }
   if (!ties.length && Array.isArray(row.unsure) && row.unsure.length) {
-    return { ok: false, player, name: player.name, scores, reason: `${player.name}: unsure on hole(s) ${row.unsure.join(", ")} and no written totals to check against — held, not entered.` };
+    const ask = row.unsure.map((h, i) => `${i ? "And" : "What did he have on"} hole ${h}? (hard to read)`).join(" ");
+    return { ok: false, player, name: player.name, scores,
+      reason: `${player.name}: unsure on hole(s) ${row.unsure.join(", ")} and no written totals to check against — held, not entered. ${ask} Reply with the score${row.unsure.length > 1 ? "s" : ""}, or the full 18 digits.` };
   }
   return { ok: true, player, scores, front, back, total: front + back, verifiedByTotals: ties.length > 0 };
 }
@@ -999,25 +1011,85 @@ async function scanCardFlow(imageUrl, round, roster, io) {
   return { rows };
 }
 
-// deps: { round, roster, scan(imageUrl) -> {rows}, saveRound(r), dryRun }
+// ---------- pending held-row questions (conversational Q&A) ----------
+// Dec 19, 2026 (Jon): instead of demanding the full 18-digit string for
+// a held row, ask what the player had on the disputed holes and confirm
+// that way. Pending entries live in deps.pending (persisted by the Deno
+// handler in groupme_bot_state.pending_questions, keyed by group, for
+// BOTH dry-run and live chats; live_round/round_draft shapes untouched).
+// Entry: { playerId, name, date, scores (candidate), secondScores,
+//   questions: [{hole, options:[..]}], answered: {hole: val},
+//   out, in, tot }
+function pendingFromRow(row, v, round) {
+  if (!v.player || !Array.isArray(row.scores) || row.scores.length !== 18 ||
+      row.scores.some((x) => !Number.isInteger(x))) return null;
+  const questions = [];
+  for (const d of row.readerDisagreement || []) {
+    questions.push({ hole: d.hole, options: [d.gpt, d.Muse] });
+  }
+  for (const h of row.unsure || []) {
+    if (!questions.some((q) => q.hole === h)) questions.push({ hole: h, options: [] });
+  }
+  questions.sort((a, b) => a.hole - b.hole);
+  return {
+    playerId: v.player.id, name: v.player.name, date: round.date,
+    scores: row.scores.slice(),
+    secondScores: Array.isArray(row.secondReaderScores) ? row.secondReaderScores.slice() : null,
+    questions, answered: {},
+    out: row.out ?? null, in: row.in ?? null, tot: row.tot ?? null,
+  };
+}
+const pendingRemaining = (p) => p.questions.filter((q) => p.answered[q.hole] === undefined);
+function pendingQuestionText(p) {
+  const left = pendingRemaining(p);
+  if (!left.length) return "";
+  const ask = left.map((q, i) =>
+    `${i ? "And" : `What did ${p.name.split(" ")[0]} have on`} hole ${q.hole}?` +
+    (q.options && q.options.length ? ` (readers saw ${q.options.join(" and ")})` : " (hard to read)")).join(" ");
+  return ask + (left.length > 1 ? ` Reply like "${left.map((q) => q.options?.[1] ?? 5).join(" and ")}".` : "");
+}
+function pendingTies(p, scores) {
+  const front = sum(scores.slice(0, 9)), back = sum(scores.slice(9));
+  const bad = [];
+  if (p.out != null && front !== p.out) bad.push(`OUT ${front} vs card ${p.out}`);
+  if (p.in != null && back !== p.in) bad.push(`IN ${back} vs card ${p.in}`);
+  if (p.tot != null && front + back !== p.tot) bad.push(`TOT ${front + back} vs card ${p.tot}`);
+  return { front, back, total: front + back, bad };
+}
+// deps: { round, roster, scan(imageUrl) -> {rows}, saveRound(r), dryRun,
+//         pending: [], savePending(list) }
 async function handlePhoto(imageUrls, deps) {
   const round = deps.round;
   if (!round || !allPlayers(round).length) {
     return { replies: ["I see a scorecard photo, but no game is set up yet. Post the setup first, then the cards."], round: null };
   }
   const entered = [], held = [];
+  if (!Array.isArray(deps.pending)) deps.pending = [];
+  let pendingChanged = false;
   for (const url of imageUrls) {
     let scan;
     try { scan = await deps.scan(url, round, deps.roster); }
     catch (e) { held.push(`Couldn't read that photo (${e.message || e}) — try again, closer and flatter.`); continue; }
     for (const row of scan.rows || []) {
       const v = verifyScanRow(row, round, deps.roster);
-      if (v.ok) { round.scores[v.player.id] = v.scores.slice(); entered.push(v); }
-      else held.push(v.reason);
+      if (v.ok) {
+        round.scores[v.player.id] = v.scores.slice(); entered.push(v);
+        const i = deps.pending.findIndex((p) => p.playerId === v.player.id);
+        if (i >= 0) { deps.pending.splice(i, 1); pendingChanged = true; }
+      } else {
+        held.push(v.reason);
+        const entry = pendingFromRow(row, v, round);
+        if (entry) {
+          const i = deps.pending.findIndex((p) => p.playerId === entry.playerId);
+          if (i >= 0) deps.pending[i] = entry; else deps.pending.push(entry);
+          pendingChanged = true;
+        }
+      }
     }
     if (!(scan.rows || []).length) held.push("Couldn't find any player rows on that photo.");
   }
   if (entered.length) await deps.saveRound(round);
+  if (pendingChanged && deps.savePending) await deps.savePending(deps.pending);
   const lines = [];
   if (entered.length) {
     lines.push("Card entered: " + entered.map((v) => `${v.player.name} ${v.front}/${v.back} = ${v.total}`).join(", ") + ".");
@@ -1093,8 +1165,161 @@ async function handleCorrection(text, deps) {
     out.push(`${c.player.name} updated${tot}.`);
   }
   if (changed) await deps.saveRound(round);
-  if (changed) out.push(standingText(round));
+  if (changed) {
+    // A correction that completes a held player's row resolves it.
+    if (Array.isArray(deps.pending) && deps.pending.length) {
+      const before = deps.pending.length;
+      for (let i = deps.pending.length - 1; i >= 0; i--) {
+        const arr = round.scores[deps.pending[i].playerId] || [];
+        if (arr.length === 18 && arr.every((v) => v !== null && v !== undefined)) deps.pending.splice(i, 1);
+      }
+      if (deps.pending.length !== before && deps.savePending) await deps.savePending(deps.pending);
+    }
+    out.push(standingText(round));
+  }
   return { replies: [out.join("\n")], round: changed ? round : null };
+}
+
+// Answer to a pending held-row question. Runs BEFORE generic
+// corrections/audit, only when a pending question exists for this
+// group, so bare numbers in normal chat stay ignored. Accepts:
+// "5", "5 and 6", "5, 6", "hole 5 = 5", "Brad hole 5 was 5",
+// "Brad 5 6", full 18 digits, front/back nine strings.
+async function handlePendingAnswer(text, deps) {
+  const round = deps.round;
+  if (!round || !Array.isArray(deps.pending) || !deps.pending.length) return null;
+  // Expire questions from a previous round/date.
+  for (let i = deps.pending.length - 1; i >= 0; i--) {
+    if (deps.pending[i].date !== round.date) deps.pending.splice(i, 1);
+  }
+  if (!deps.pending.length) {
+    if (deps.savePending) await deps.savePending(deps.pending);
+    return null;
+  }
+  const lines = (text || "").split(/\n+/).map((s) => stripAddress(s)).filter(Boolean);
+  const replies = [];
+  let handled = false, roundChanged = false, pendingChanged = false;
+
+  const finishEntry = async (p, scores) => {
+    const t = pendingTies(p, scores);
+    if (t.bad.length) {
+      p.scores = scores.slice(); pendingChanged = true;
+      replies.push(`That gives ${p.name} ${t.front}/${t.back} = ${t.total}, but it doesn't tie to the card (${t.bad.join("; ")}) — still held. ` +
+        `Check the hole scores again, or reply "${p.name} " followed by the full 18 digits.`);
+      return;
+    }
+    round.scores[p.playerId] = scores.slice(); roundChanged = true;
+    const i = deps.pending.indexOf(p);
+    if (i >= 0) deps.pending.splice(i, 1);
+    pendingChanged = true;
+    replies.push(`${p.name} confirmed ${t.front}/${t.back} = ${t.total} — entered.`);
+  };
+  const applyAnswers = async (p, pairs) => {
+    for (const [hole, val] of pairs) {
+      if (val < 1 || val > 2 * PARS[hole - 1]) {
+        replies.push(`${val} on hole ${hole} is over double par — check that one.`);
+        return;
+      }
+    }
+    for (const [hole, val] of pairs) { p.answered[hole] = val; p.scores[hole - 1] = val; }
+    pendingChanged = true;
+    const left = pendingRemaining(p);
+    if (left.length) {
+      const got = pairs.map(([h, v]) => `hole ${h} = ${v}`).join(", ");
+      replies.push(`Got it — ${p.name.split(" ")[0]} ${got}. ${pendingQuestionText(p)}`);
+      return;
+    }
+    await finishEntry(p, p.scores);
+  };
+
+  for (const line of lines) {
+    // Full correction forms naming a pending player resolve through
+    // the tie check (front/back nine fill the candidate row).
+    const corr = parseCorrection(line, round);
+    if (corr && !corr.error && corr.player) {
+      const p = deps.pending.find((x) => x.playerId === corr.player.id);
+      if (p) {
+        handled = true;
+        if (corr.scores && !corr.offset) await finishEntry(p, corr.scores);
+        else if (corr.scores) {
+          const scores = p.scores.slice();
+          corr.scores.forEach((v, i) => { scores[corr.offset + i] = v; });
+          p.questions.forEach((q) => {
+            if (q.hole > corr.offset && q.hole <= corr.offset + 9) p.answered[q.hole] = scores[q.hole - 1];
+          });
+          pendingChanged = true;
+          if (pendingRemaining(p).length) {
+            p.scores = scores;
+            replies.push(`Got it. ${pendingQuestionText(p)}`);
+          } else await finishEntry(p, scores);
+        } else await applyAnswers(p, [[corr.hole, corr.val]]);
+        continue;
+      }
+      continue; // correction for a non-pending player: generic handler
+    }
+    // Name prefix? Longest leading words matching a pending player.
+    let target = null, rest = line;
+    const words = line.replace(/[:]/g, " ").split(/\s+/).filter(Boolean);
+    for (let n = Math.min(3, words.length - 1); n >= 1 && !target; n--) {
+      const m = matchName(words.slice(0, n).join(" "), deps.pending.map((p) => ({ id: p.playerId, name: p.name })));
+      if (m.player) {
+        target = deps.pending.find((p) => p.playerId === m.player.id);
+        rest = words.slice(n).join(" ");
+      }
+    }
+    // Hole-qualified pairs: "hole 5 = 5", "hole 5 was 5 and hole 8 = 6"
+    const pairMatches = [...rest.matchAll(/hole\s*(\d{1,2})\s*(?:=|was|is|:)?\s*(\d{1,2})/gi)];
+    const stripped = rest.replace(/hole\s*\d{1,2}\s*(?:=|was|is|:)?\s*\d{1,2}/gi, "")
+      .replace(/\band\b/gi, "").replace(/[\s,.]/g, "");
+    let pairs = null, bareValues = null;
+    if (pairMatches.length && !stripped) {
+      pairs = pairMatches.map((m) => [Number(m[1]), Number(m[2])]);
+    } else if (/^\d{18}$/.test(rest.replace(/\s/g, ""))) {
+      bareValues = null;
+      if (!target && deps.pending.length === 1) target = deps.pending[0];
+      if (target) {
+        handled = true;
+        await finishEntry(target, rest.replace(/\s/g, "").split("").map(Number));
+        continue;
+      }
+      continue;
+    } else if (/^\d{1,2}(?:\s*(?:,|and)\s*\d{1,2}|\s+\d{1,2})*$/i.test(rest)) {
+      bareValues = rest.match(/\d{1,2}/g).map(Number);
+    } else {
+      continue; // not an answer shape: let other handlers see it
+    }
+    if (!target) {
+      const withQuestions = deps.pending.filter((p) => p.questions.length);
+      if (withQuestions.length === 1) target = withQuestions[0];
+      else if (withQuestions.length > 1) {
+        handled = true;
+        replies.push(`Which player — ${withQuestions.map((p) => p.name).join(" or ")}? Reply like "${withQuestions[0].name.split(" ")[0]} ${rest}".`);
+        continue;
+      } else continue;
+    }
+    handled = true;
+    if (pairs) { await applyAnswers(target, pairs); continue; }
+    // Bare values map to remaining question holes in order; when all
+    // were answered but didn't tie, they re-map to all question holes.
+    let holes = pendingRemaining(target).map((q) => q.hole);
+    if (!holes.length) holes = target.questions.map((q) => q.hole);
+    if (!holes.length) {
+      replies.push(`${target.name} needs the full row — reply "${target.name} front <9 digits>", "${target.name} back <9 digits>", or the full 18 digits.`);
+      continue;
+    }
+    if (bareValues.length > holes.length) {
+      replies.push(`I only need ${holes.length} score${holes.length > 1 ? "s" : ""} for ${target.name} (hole${holes.length > 1 ? "s" : ""} ${holes.join(", ")}) — got ${bareValues.length}.`);
+      continue;
+    }
+    await applyAnswers(target, bareValues.map((v, i) => [holes[i], v]));
+  }
+  if (!handled) return null;
+  if (roundChanged) await deps.saveRound(round);
+  if (pendingChanged && deps.savePending) await deps.savePending(deps.pending);
+  if (roundChanged) replies.push(standingText(round));
+  const next = deps.pending.find((p) => pendingRemaining(p).length);
+  if (next && roundChanged) replies.push(pendingQuestionText(next));
+  return { replies: [replies.join("\n")], round: roundChanged ? round : null };
 }
 
 // ---------- audit questions (deterministic; ENGINE numbers only) ----------
@@ -1123,7 +1348,10 @@ function isAddressed(text) {
   if (/^(@|bot\b|scorekeeper\b|audit\b)/i.test(t)) return true;
   return /^(why did|show hole|what does .+ (owe|collect|get)|what if|birdies\??|standings\??|settlement\??|totals\??|help\??)$/i.test(t) ||
     /^(why did|show hole|what if)\b/i.test(t) ||
-    /^what does .+ (owe|collect|get)\b/i.test(t);
+    /^what does .+ (owe|collect|get)\b/i.test(t) ||
+    /^what did .+ (shoot|score|have)\b/i.test(t) ||
+    /^how did .+ do\??$/i.test(t) ||
+    /^.+['’]s scores?\??$/i.test(t);
 }
 
 function birdiePts(r, pid) {
@@ -1214,6 +1442,28 @@ function answerQuestion(rawText, r) {
     const verb = amt > 0 ? `collects ${moneyFmt(amt)}` : amt < 0 ? `owes ${moneyFmt(-amt)}` : "is square";
     return `${match.player.name} (Team ${team}) ${verb}${isComplete(r) ? "" : " so far"}.\n${settlementText(r).text}`;
   }
+  if ((m = text.match(/^what did (.+?) (?:shoot|score|have)(?: on hole (\d{1,2}))?$/i)) ||
+      (m = text.match(/^how did (.+?) do$/i)) ||
+      (m = text.match(/^(.+?)['’]s scores?$/i))) {
+    const match = matchName(m[1], allPlayers(r));
+    if (!match.player) return match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}.` : `"${m[1]}" isn't in today's setup.`;
+    const arr = r.scores[match.player.id] || [];
+    if (m[2]) {
+      const hole = Number(m[2]);
+      if (hole < 1 || hole > 18) return `Hole ${hole} doesn't exist.`;
+      const v = arr[hole - 1];
+      return v === null || v === undefined
+        ? `${match.player.name} has no score entered on hole ${hole} yet.`
+        : `${match.player.name} had ${v} on hole ${hole} (par ${PARS[hole - 1]}).`;
+    }
+    const entered = arr.filter((v) => v !== null && v !== undefined).length;
+    if (!entered) return `${match.player.name} has no scores entered yet.`;
+    const shown = arr.map((v) => v ?? "–").join(" ");
+    if (entered === 18) {
+      return `${match.player.name} shot ${sum(arr.slice(0, 9))}/${sum(arr.slice(9))} = ${sum(arr)}.\n${shown}`;
+    }
+    return `${match.player.name} has ${entered}/18 holes entered so far.\n${shown}`;
+  }
   if (/^(standings|settlement|totals|score|who'?s winning)$/.test(t)) return standingText(r);
   if ((m = text.match(/^what if (.+?) hole (\d{1,2}) (?:was|is|=) (\d{1,2})$/i))) {
     const match = matchName(m[1], allPlayers(r));
@@ -1249,6 +1499,8 @@ async function handleMessage(msg, deps) {
     return { replies: out.replies, handled: true };
   }
   if (deps.liveRound && allPlayers(deps.liveRound).length) {
+    const pend = await handlePendingAnswer(text, { ...deps, round: deps.liveRound });
+    if (pend) return { replies: pend.replies, handled: true };
     const corr = await handleCorrection(stripAddress(text), { ...deps, round: deps.liveRound });
     if (corr) return { replies: corr.replies, handled: true };
   }
@@ -1272,6 +1524,7 @@ const json = (body: unknown, status = 200) =>
 // isolates restart, so this is best-effort only; the table is the fix.
 const memSeen = new Set<string>();
 const memTestRounds: Record<string, unknown> = {};
+const memPending: Record<string, unknown> = {};
 
 function botIdFor(groupId: string): string | null {
   const mapRaw = Deno.env.get("GROUPME_BOT_IDS");
@@ -1502,6 +1755,27 @@ Deno.serve(async (req) => {
 
   let liveRound: any = null;
   let latestTestRounds: any = botState?.test_rounds || {};
+  // Pending held-row questions, keyed by group for BOTH dry-run and
+  // live chats (live_round/round_draft shapes untouched). Stored in
+  // groupme_bot_state.pending_questions; if that column isn't migrated
+  // yet, persistBotState retries without it and pending is memory-only.
+  let latestPending: any = botState?.pending_questions || {};
+  const pending: any[] = latestPending[groupId] || memPending[groupId] || [];
+  const persistBotState = async (seenIds: string[]) => {
+    if (!botState) return;
+    const base = {
+      id: 1, seen_ids: seenIds, test_rounds: latestTestRounds,
+      updated_at: new Date().toISOString(),
+    };
+    const { error } = await admin.from("groupme_bot_state")
+      .upsert({ ...base, pending_questions: latestPending });
+    if (error) await admin.from("groupme_bot_state").upsert(base).then(() => {}, () => {});
+  };
+  const savePending = async (list: any[]) => {
+    memPending[groupId] = list;
+    latestPending = { ...latestPending, [groupId]: list };
+    await persistBotState(seen);
+  };
   if (dryRun) {
     liveRound = (botState?.test_rounds && botState.test_rounds[groupId]) || memTestRounds[groupId] || null;
   } else {
@@ -1512,9 +1786,7 @@ Deno.serve(async (req) => {
     if (dryRun) {
       memTestRounds[groupId] = round;
       latestTestRounds = { ...latestTestRounds, [groupId]: round };
-      if (botState) {
-        await admin.from("groupme_bot_state").upsert({ id: 1, test_rounds: latestTestRounds, seen_ids: seen, updated_at: new Date().toISOString() });
-      }
+      await persistBotState(seen);
       return;
     }
     const now = new Date().toISOString();
@@ -1531,6 +1803,7 @@ Deno.serve(async (req) => {
     result = await handleMessage(msg, {
       roster: rosterFull, liveRound, savedDates,
       todayYmd: chicagoToday(), dryRun, saveRound,
+      pending, savePending,
       scan: scanCard, seenIds: memSeen,
     });
   } catch (e) {
@@ -1542,12 +1815,9 @@ Deno.serve(async (req) => {
   for (const reply of result.replies || []) await postReply(groupId, reply);
 
   if (botState && msgId) {
-    const nextSeen = [...seen, msgId].slice(-500);
-    await admin.from("groupme_bot_state").upsert({
-      id: 1, seen_ids: nextSeen,
-      test_rounds: latestTestRounds,
-      updated_at: new Date().toISOString(),
-    }).then(() => {}, () => {});
+    // latestPending/latestTestRounds, never the stale botState snapshot:
+    // this final write must not clobber state saved during handling.
+    await persistBotState([...seen, msgId].slice(-500));
   }
   return json({ ok: true, handled: !!result.handled, dryRun });
 });
