@@ -709,7 +709,9 @@ function missingText(r, pending) {
   if (incomplete.length) {
     bits.push("missing scores: " + incomplete.map((x) => `${x.p.name} (${x.n}/18 holes)`).join(", "));
   }
-  const held = (pending || []).filter((p) => p.date === r.date);
+  const held = (pending || []).filter((p) => p.date === r.date &&
+    !(pendingCandidate(p) && (r.scores[p.playerId] || []).length === 18 &&
+      (r.scores[p.playerId] || []).every((v) => v !== null && v !== undefined)));
   if (held.length) bits.push("held rows: " + held.map((p) => p.name).join(", "));
   return bits.length ? `Not ready to confirm — ${bits.join("; ")}.` : "";
 }
@@ -1160,6 +1162,14 @@ function pendingFromRow(row, v, round) {
   };
 }
 const pendingRemaining = (p) => p.questions.filter((q) => p.answered[q.hole] === undefined);
+// A pending entry is only completable from answers when it retained
+// the candidate row (18 integer scores). Legacy entries without one
+// must ask for the full row — never enter just the answered hole(s).
+const pendingCandidate = (p) => (p && Array.isArray(p.scores) && p.scores.length === 18 &&
+  p.scores.every((x) => Number.isInteger(x))) ? p.scores : null;
+const pendingNeedsFullRow = (p) =>
+  `I don't have ${p.name}'s held card scores saved, so I can't complete that row from one hole. ` +
+  `Reply "${p.name} <18 digits>" with the full row, or repost the card photo.`;
 function pendingQuestionText(p) {
   const left = pendingRemaining(p);
   if (!left.length) return "";
@@ -1308,6 +1318,8 @@ async function handleCorrection(text, deps) {
   for (const c of parsed) {
     if (!c) continue;
     if (c.error) { out.push(c.error); continue; }
+    const beforeArr = round.scores[c.player.id] || [];
+    const wasEmpty = !beforeArr.some((v) => v !== null && v !== undefined);
     if (c.scores && c.scores.length === 18) round.scores[c.player.id] = c.scores.slice();
     else if (c.scores) {
       if (!Array.isArray(round.scores[c.player.id])) round.scores[c.player.id] = Array(18).fill(null);
@@ -1325,6 +1337,16 @@ async function handleCorrection(text, deps) {
     if (tie && tie.bad.length) {
       out.push(`${c.player.name} entered${tot} — card totals differed (${tie.bad.join("; ")}); ` +
         `entered as typed anyway (card totals may be gross).`);
+    } else if (!complete) {
+      // Never let a partial row look entered: name exactly how much
+      // is in. A single hole into an empty row is usually a held-card
+      // answer whose pending entry was lost — say how to fix it.
+      const inCount = arr.filter((v) => v !== null && v !== undefined).length;
+      out.push(`${c.player.name} updated — but only ${inCount}/18 holes are entered for ${c.player.name.split(" ")[0]}; ` +
+        `the rest of the card is NOT in.` +
+        (wasEmpty
+          ? ` If that was answering a held card, I don't have the held row saved — reply "${c.player.name} <18 digits>" with the full row, or repost the card photo.`
+          : ""));
     } else out.push(`${c.player.name} updated${tot}.`);
   }
   const scoresChanged = JSON.stringify(round.scores) !== scoresBefore;
@@ -1370,9 +1392,18 @@ function parseCardTotals(text) {
 async function handlePendingAnswer(text, deps) {
   const round = deps.round;
   if (!round || !Array.isArray(deps.pending) || !deps.pending.length) return null;
-  // Expire questions from a previous round/date.
+  // Expire questions from a previous round/date, and drop entries
+  // whose candidate row is already entered verbatim (a resolved entry
+  // resurrected by a concurrent invocation's stale snapshot merge).
   for (let i = deps.pending.length - 1; i >= 0; i--) {
-    if (deps.pending[i].date !== round.date) deps.pending.splice(i, 1);
+    const p = deps.pending[i];
+    const cand = pendingCandidate(p);
+    const entered = round.scores[p.playerId] || [];
+    if (p.date !== round.date ||
+        (cand && entered.length === 18 &&
+         entered.every((v) => v !== null && v !== undefined))) {
+      deps.pending.splice(i, 1);
+    }
   }
   if (!deps.pending.length) {
     if (deps.savePending) await deps.savePending(deps.pending);
@@ -1408,6 +1439,11 @@ async function handlePendingAnswer(text, deps) {
     }
   };
   const finishEntry = async (p, scores) => {
+    if (!Array.isArray(scores) || scores.length !== 18 ||
+        scores.some((x) => !Number.isInteger(x))) {
+      replies.push(pendingNeedsFullRow(p));
+      return;
+    }
     const t = pendingTies(p, scores);
     if (t.bad.length) {
       p.scores = scores.slice(); pendingChanged = true;
@@ -1418,6 +1454,7 @@ async function handlePendingAnswer(text, deps) {
     enterPending(p, scores, `${p.name} confirmed ${t.front}/${t.back} = ${t.total} — entered.`);
   };
   const applyAnswers = async (p, pairs) => {
+    if (!pendingCandidate(p)) { replies.push(pendingNeedsFullRow(p)); return; }
     for (const [hole, val] of pairs) {
       if (val < 1 || val > 2 * PARS[hole - 1]) {
         replies.push(`${val} on hole ${hole} is over double par — check that one.`);
@@ -1462,6 +1499,7 @@ async function handlePendingAnswer(text, deps) {
         continue;
       }
       handled = true;
+      if (!pendingCandidate(p)) { replies.push(pendingNeedsFullRow(p)); continue; }
       p.out = card.out; p.in = card.in; p.tot = card.out + card.in;
       pendingChanged = true;
       const t = pendingTies(p, p.scores);
@@ -1491,6 +1529,7 @@ async function handlePendingAnswer(text, deps) {
         handled = true;
         if (corr.scores && corr.scores.length === 18) enterAuthoritative(p, corr.scores);
         else if (corr.scores) {
+          if (!pendingCandidate(p)) { replies.push(pendingNeedsFullRow(p)); continue; }
           const scores = p.scores.slice();
           corr.scores.forEach((v, i) => { scores[corr.offset + i] = v; });
           p.questions.forEach((q) => {
@@ -1524,6 +1563,10 @@ async function handlePendingAnswer(text, deps) {
     let pairs = null, bareValues = null;
     if (pairMatches.length && !stripped) {
       pairs = pairMatches.map((m) => [Number(m[1]), Number(m[2])]);
+    } else if (target && /^(\d{1,2})\s*(?:=|:)\s*(\d{1,2})$/.test(rest)) {
+      // "Ray Black 17 = 5" — hole number, then value.
+      const m = rest.match(/^(\d{1,2})\s*(?:=|:)\s*(\d{1,2})$/);
+      pairs = [[Number(m[1]), Number(m[2])]];
     } else if (/^\d{18}$/.test(rest.replace(/\s/g, ""))) {
       bareValues = null;
       if (!target && deps.pending.length === 1) target = deps.pending[0];
@@ -1540,7 +1583,19 @@ async function handlePendingAnswer(text, deps) {
     }
     if (!target) {
       const withQuestions = deps.pending.filter((p) => p.questions.length);
-      if (withQuestions.length === 1) target = withQuestions[0];
+      // Infer the player when the answer shape fits exactly one held
+      // row: hole-qualified pairs naming only that row's disputed
+      // holes, or a bare-value count matching only that row's
+      // remaining questions ("6 and 6 and 6 and 6 and 6" = Keith,
+      // not Ray, when both are held).
+      const fits = withQuestions.filter((p) => {
+        const rem = pendingRemaining(p).map((q) => q.hole);
+        if (pairs) return pairs.every(([h]) => rem.includes(h));
+        if (bareValues) return bareValues.length > 1 && bareValues.length === rem.length;
+        return false;
+      });
+      if (fits.length === 1) target = fits[0];
+      else if (withQuestions.length === 1) target = withQuestions[0];
       else if (withQuestions.length > 1) {
         handled = true;
         replies.push(`Which player — ${withQuestions.map((p) => p.name).join(" or ")}? Reply like "${withQuestions[0].name.split(" ")[0]} ${rest}".`);
@@ -1555,6 +1610,11 @@ async function handlePendingAnswer(text, deps) {
     if (!holes.length) holes = target.questions.map((q) => q.hole);
     if (!holes.length) {
       replies.push(`${target.name} needs the full row — reply "${target.name} front <9 digits>", "${target.name} back <9 digits>", or the full 18 digits.`);
+      continue;
+    }
+    if (bareValues.length === 2 && holes.length === 1 && bareValues[0] === holes[0]) {
+      // "Ray 17 5" — hole number, then value.
+      await applyAnswers(target, [[holes[0], bareValues[1]]]);
       continue;
     }
     if (bareValues.length > holes.length) {
@@ -1936,6 +1996,60 @@ async function llmAnswer(text, r, deps) {
   }
 }
 
+// ---------- bot-state merge (concurrent invocations) ----------
+// Cards are often posted in quick succession, so invocations overlap:
+// each loads groupme_bot_state, then writes it back. Writing the
+// loaded snapshot verbatim clobbers a concurrent invocation's pending
+// held rows / entered scores (Dec 20, 2026: Ray Black's held row
+// vanished, so his answer fell through to a single-hole correction).
+// The Deno handler re-reads the row at persist time and merges with
+// these pure helpers instead: pending entries union by player (this
+// invocation wins per player; resolved entries that resurface are
+// dropped by handlePendingAnswer once the row is entered), entered
+// scores union per hole (non-null wins, this invocation wins ties).
+function mergePendingLists(fresh, mine) {
+  const byId = new Map();
+  for (const p of fresh || []) if (p && p.playerId != null) byId.set(p.playerId, p);
+  for (const p of mine || []) if (p && p.playerId != null) byId.set(p.playerId, p);
+  return [...byId.values()];
+}
+function mergeGroupState(fresh, mine) {
+  const f = Array.isArray(fresh) ? { pending: fresh, confirmation: null } : (fresh || {});
+  const m = Array.isArray(mine) ? { pending: mine, confirmation: null } : (mine || {});
+  return {
+    pending: mergePendingLists(f.pending, m.pending),
+    // Fingerprint+date checks make a stale confirmation harmless.
+    confirmation: m.confirmation || f.confirmation || null,
+  };
+}
+function mergePendingQuestions(fresh, mine) {
+  const out = { ...(fresh || {}) };
+  for (const [gid, value] of Object.entries(mine || {})) {
+    out[gid] = mergeGroupState(out[gid], value);
+  }
+  return out;
+}
+function mergeTestRound(fresh, mine) {
+  if (!fresh) return mine || null;
+  if (!mine) return fresh;
+  if (fresh.date !== mine.date) return mine;
+  const scores = { ...(fresh.scores || {}) };
+  for (const [id, arr] of Object.entries(mine.scores || {})) {
+    const base = Array.isArray(scores[id]) ? scores[id] : [];
+    scores[id] = Array.from({ length: 18 }, (_, i) =>
+      (arr && arr[i] !== null && arr[i] !== undefined) ? arr[i]
+        : (base[i] !== undefined ? base[i] : null));
+  }
+  return { ...fresh, ...mine, scores };
+}
+function mergeTestRounds(fresh, mine) {
+  const out = { ...(fresh || {}) };
+  for (const [gid, round] of Object.entries(mine || {})) {
+    out[gid] = mergeTestRound(out[gid], round);
+  }
+  return out;
+}
+
 // ---------- routing ----------
 // deps: { roster, liveRound, savedDates, todayYmd, dryRun, saveRound,
 //         scan, seenIds:Set, pending, savePending,
@@ -2254,8 +2368,19 @@ Deno.serve(async (req) => {
     ? null : (storedGroupState.confirmation || null);
   const persistBotState = async (seenIds: string[]) => {
     if (!botState) return;
+    // Re-read and merge: overlapping invocations (cards posted in
+    // quick succession) must not clobber each other's pending held
+    // rows or entered scores with a stale snapshot.
+    let fresh: any = null;
+    try {
+      const { data } = await admin.from("groupme_bot_state").select("*").eq("id", 1).single();
+      fresh = data || null;
+    } catch { fresh = null; }
+    const mergedSeen = [...new Set([...(fresh?.seen_ids || []), ...seenIds])].slice(-500);
+    latestTestRounds = mergeTestRounds(fresh?.test_rounds, latestTestRounds);
+    latestPending = mergePendingQuestions(fresh?.pending_questions, latestPending);
     const base = {
-      id: 1, seen_ids: seenIds, test_rounds: latestTestRounds,
+      id: 1, seen_ids: mergedSeen, test_rounds: latestTestRounds,
       updated_at: new Date().toISOString(),
     };
     const { error } = await admin.from("groupme_bot_state")
