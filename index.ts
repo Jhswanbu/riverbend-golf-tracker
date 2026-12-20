@@ -24,9 +24,11 @@
 // to go live.
 //
 // The bot NEVER saves/finalizes a round to `games`. When every score is
-// in it replies with the settlement and says the round is ready to save
-// in the app. (A guarded "save round" chat command was considered and
-// deliberately left out for v1.)
+// in, the captain confirmation gate posts every total plus the
+// PROVISIONAL settlement; only a "confirm" reply makes it FINAL and
+// ready to save in the app (a consistent card misread can pass every
+// internal check — Dec 19, 2026 Hunter 84 vs 86 — so a human glances
+// at the totals before money is final).
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 /* === BOT CORE BEGIN === */
@@ -549,7 +551,7 @@ function roundFromSetup(resolved, settings, dateYmd, rosterById) {
   [...team1, ...team2].forEach((p) => { scores[p.id] = Array(18).fill(null); });
   return {
     date: dateYmd, team1, team2, groups: resolved.groups,
-    settings, scores, notes: resolved.notes || [],
+    settings, scores, confirmed: false, notes: resolved.notes || [],
     strokeNotes: resolved.strokeNotes || [], assumptions: resolved.assumptions || [],
   };
 }
@@ -586,7 +588,7 @@ function roundFromLiveState(state) {
   return {
     date: ymdFromTrackerDate(state.roundDate),
     team1: state.teams.team1 || [], team2: state.teams.team2 || [],
-    groups: state.groups || [], settings: settingsFromTracker(state.settings),
+    groups: state.groups || [], settings: settingsFromTracker(state.settings), confirmed: false,
     scores: state.scores || {}, notes: [], strokeNotes: [], assumptions: [],
   };
 }
@@ -618,9 +620,126 @@ function settlementText(r, heading) {
   lines.push(`Team 1 ${moneyFmt(res.team1Amt)}/player · Team 2 ${moneyFmt(res.team2Amt)}/player`);
   return { text: lines.join("\n"), res };
 }
-function standingText(r) {
+// ---------- captain confirmation gate ----------
+// A consistent misread (holes AND written totals wrong the same way)
+// passes every internal check, so when the round completes the bot
+// posts every total for a human glance and labels the settlement
+// PROVISIONAL until someone replies "confirm". Confirmation is bound
+// to a fingerprint of date+teams+settings+scores: any score change
+// (chat or app) invalidates it and the gate re-asks. Persisted by the
+// Deno handler inside groupme_bot_state.pending_questions (no new
+// migration; live_round/round_draft shapes untouched).
+function roundFingerprint(r) {
+  const key = JSON.stringify({
+    d: r.date,
+    t: [r.team1.map((p) => p.id), r.team2.map((p) => p.id)],
+    s: r.settings,
+    sc: allPlayers(r).map((p) => r.scores[p.id] || []),
+  });
+  let h = 5381;
+  for (let i = 0; i < key.length; i++) h = ((h << 5) + h + key.charCodeAt(i)) >>> 0;
+  return h.toString(36) + ":" + key.length;
+}
+const isConfirmed = (r) => !!(r && r.confirmed);
+function applyConfirmation(r, confirmation) {
+  if (!r) return r;
+  r.confirmed = !!(confirmation && confirmation.date === r.date &&
+    confirmation.fingerprint === roundFingerprint(r) && isComplete(r));
+  return r;
+}
+async function resetConfirmation(r, deps) {
+  if (!r || !r.confirmed) return false;
+  r.confirmed = false;
+  if (deps && deps.saveConfirmation) await deps.saveConfirmation(null);
+  return true;
+}
+function shortNames(r) {
+  const firsts = {};
+  allPlayers(r).forEach((p) => { const f = p.name.split(" ")[0]; firsts[f] = (firsts[f] || 0) + 1; });
+  return (p) => {
+    const parts = p.name.split(" ");
+    return firsts[parts[0]] > 1 && parts[1] ? `${parts[0]} ${parts[1][0]}` : parts[0];
+  };
+}
+function totalsLines(r) {
+  const short = shortNames(r);
+  const byId = Object.fromEntries(allPlayers(r).map((p) => [p.id, p]));
+  const fmt = (p) => {
+    const a = r.scores[p.id] || [];
+    return `${short(p)} ${sum(a)} (${sum(a.slice(0, 9))}/${sum(a.slice(9))})`;
+  };
+  const lines = [], seen = new Set();
+  for (const g of r.groups || []) {
+    const ps = (g.playerIds || []).map((id) => byId[id]).filter(Boolean);
+    if (!ps.length) continue;
+    ps.forEach((p) => seen.add(p.id));
+    lines.push(`G${g.id}: ${ps.map(fmt).join(", ")}`);
+  }
+  const rest = allPlayers(r).filter((p) => !seen.has(p.id));
+  if (rest.length && lines.length) lines.push(`Also: ${rest.map(fmt).join(", ")}`);
+  if (!lines.length) {
+    lines.push(`Team 1: ${r.team1.map(fmt).join(", ")}`);
+    lines.push(`Team 2: ${r.team2.map(fmt).join(", ")}`);
+  }
+  return lines;
+}
+function gateText(r) {
+  const res = engineFor(r).settle(18);
+  const bird = res.rows.find((x) => x.key === "birdie");
+  const lines = [
+    "All cards in — captain check before this is final. Totals (front/back):",
+    ...totalsLines(r),
+    `Birdie points: Team 1 ${bird ? bird.t1 : 0} – Team 2 ${bird ? bird.t2 : 0}.`,
+    settlementText(r, `PROVISIONAL settlement — Team 1 ${res.t1Bets} bets, Team 2 ${res.t2Bets} bets`).text,
+    'Reply "confirm" if the totals look right, or send a correction ("Hunter Hargraves <18 digits>" or "Hunter hole 5 = 6").',
+  ];
+  return lines.join("\n");
+}
+function finalText(r) {
+  const res = engineFor(r).settle(18);
+  return settlementText(r, `FINAL settlement — Team 1 ${res.t1Bets} bets, Team 2 ${res.t2Bets} bets`).text +
+    "\nConfirmed. All cards in — ready to save in the app (I don't save it myself).";
+}
+function missingText(r, pending) {
+  const bits = [];
+  if (!r || !allPlayers(r).length) return "Nothing to confirm — no game is set up yet. Post the setup first.";
+  const incomplete = allPlayers(r)
+    .map((p) => ({ p, n: (r.scores[p.id] || []).filter((v) => v !== null && v !== undefined).length }))
+    .filter((x) => x.n < 18);
+  if (incomplete.length) {
+    bits.push("missing scores: " + incomplete.map((x) => `${x.p.name} (${x.n}/18 holes)`).join(", "));
+  }
+  const held = (pending || []).filter((p) => p.date === r.date);
+  if (held.length) bits.push("held rows: " + held.map((p) => p.name).join(", "));
+  return bits.length ? `Not ready to confirm — ${bits.join("; ")}.` : "";
+}
+async function handleConfirm(deps) {
+  const r = deps.liveRound;
+  if (!r || !allPlayers(r).length) return { replies: [missingText(r, deps.pending)], handled: true };
+  applyConfirmation(r, deps.confirmation);
+  if (isConfirmed(r)) {
+    return { replies: ["Already confirmed.\n" + finalText(r)], handled: true };
+  }
+  const missing = missingText(r, deps.pending);
+  if (missing) return { replies: [missing], handled: true };
+  r.confirmed = true;
+  if (deps.saveConfirmation) {
+    await deps.saveConfirmation({ date: r.date, fingerprint: roundFingerprint(r) });
+  }
+  return { replies: [finalText(r)], handled: true };
+}
+function standingText(r, pending) {
   const done = completeCount(r), total = allPlayers(r).length;
-  if (isComplete(r)) return settlementText(r).text + "\nAll cards in — ready to save in the app (I don't save it myself).";
+  if (isComplete(r)) {
+    if (isConfirmed(r)) return finalText(r);
+    const missing = missingText(r, pending);
+    if (missing) {
+      const res = engineFor(r).settle(18);
+      return settlementText(r, `PROVISIONAL settlement — Team 1 ${res.t1Bets} bets, Team 2 ${res.t2Bets} bets`).text +
+        "\n" + missing;
+    }
+    return gateText(r);
+  }
   const res = engineFor(r).settle(18);
   return `Running standing (${done}/${total} cards complete): bets T1 ${res.t1Bets} – T2 ${res.t2Bets}, ` +
     `T1 ${moneyFmt(res.team1Amt)}/player · T2 ${moneyFmt(res.team2Amt)}/player so far.`;
@@ -681,6 +800,7 @@ async function handleSetup(text, deps) {
   const round = roundFromSetup(resolved, settings, date, rosterById);
   const replaced = live && live.date === date && (live.team1.length || live.team2.length);
   await deps.saveRound(round);
+  if (deps.saveConfirmation) await deps.saveConfirmation(null);
   // New setup: any pending held-row questions belong to the old round.
   if (Array.isArray(deps.pending) && deps.pending.length) {
     deps.pending.length = 0;
@@ -1064,6 +1184,8 @@ async function handlePhoto(imageUrls, deps) {
     return { replies: ["I see a scorecard photo, but no game is set up yet. Post the setup first, then the cards."], round: null };
   }
   const entered = [], held = [];
+  const scoresBefore = JSON.stringify(round.scores);
+  const wasConfirmed = isConfirmed(round);
   if (!Array.isArray(deps.pending)) deps.pending = [];
   let pendingChanged = false;
   for (const url of imageUrls) {
@@ -1088,6 +1210,9 @@ async function handlePhoto(imageUrls, deps) {
     }
     if (!(scan.rows || []).length) held.push("Couldn't find any player rows on that photo.");
   }
+  const scoresChanged = JSON.stringify(round.scores) !== scoresBefore;
+  const confirmationReset = scoresChanged && wasConfirmed
+    ? await resetConfirmation(round, deps) : false;
   if (entered.length) await deps.saveRound(round);
   if (pendingChanged && deps.savePending) await deps.savePending(deps.pending);
   const lines = [];
@@ -1095,7 +1220,8 @@ async function handlePhoto(imageUrls, deps) {
     lines.push("Card entered: " + entered.map((v) => `${v.player.name} ${v.front}/${v.back} = ${v.total}`).join(", ") + ".");
   }
   if (held.length) lines.push("Held (not entered):\n- " + held.join("\n- "));
-  if (entered.length || held.length) lines.push(standingText(round));
+  if (confirmationReset) lines.push("Scores changed after confirmation — back to provisional; please re-check and confirm again.");
+  if (entered.length || held.length) lines.push(standingText(round, deps.pending));
   return { replies: [lines.join("\n")], round: entered.length ? round : null };
 }
 
@@ -1174,6 +1300,8 @@ async function handleCorrection(text, deps) {
   const round = deps.round;
   const out = [];
   let changed = false;
+  const scoresBefore = JSON.stringify(round.scores);
+  const wasConfirmed = isConfirmed(round);
   // Held-row card totals, captured before applying: a named full-18
   // string enters even when it differs from the card (gross vs net).
   const heldById = new Map((deps.pending || []).map((p) => [p.playerId, p]));
@@ -1199,6 +1327,9 @@ async function handleCorrection(text, deps) {
         `entered as typed anyway (card totals may be gross).`);
     } else out.push(`${c.player.name} updated${tot}.`);
   }
+  const scoresChanged = JSON.stringify(round.scores) !== scoresBefore;
+  const confirmationReset = scoresChanged && wasConfirmed
+    ? await resetConfirmation(round, deps) : false;
   if (changed) await deps.saveRound(round);
   if (changed) {
     // A correction that completes a held player's row resolves it.
@@ -1210,7 +1341,8 @@ async function handleCorrection(text, deps) {
       }
       if (deps.pending.length !== before && deps.savePending) await deps.savePending(deps.pending);
     }
-    out.push(standingText(round));
+    if (confirmationReset) out.push("Scores changed after confirmation — back to provisional; please re-check and confirm again.");
+    out.push(standingText(round, deps.pending));
   }
   return { replies: [out.join("\n")], round: changed ? round : null };
 }
@@ -1248,6 +1380,8 @@ async function handlePendingAnswer(text, deps) {
   }
   const lines = (text || "").split(/\n+/).map((s) => stripAddress(s)).filter(Boolean);
   const replies = [];
+  const scoresBefore = JSON.stringify(round.scores);
+  const wasConfirmed = isConfirmed(round);
   let handled = false, roundChanged = false, pendingChanged = false;
 
   const cardTotalsText = (p) =>
@@ -1430,9 +1564,13 @@ async function handlePendingAnswer(text, deps) {
     await applyAnswers(target, bareValues.map((v, i) => [holes[i], v]));
   }
   if (!handled) return null;
+  const confirmationReset = roundChanged &&
+    JSON.stringify(round.scores) !== scoresBefore && wasConfirmed
+    ? await resetConfirmation(round, deps) : false;
   if (roundChanged) await deps.saveRound(round);
   if (pendingChanged && deps.savePending) await deps.savePending(deps.pending);
-  if (roundChanged) replies.push(standingText(round));
+  if (confirmationReset) replies.push("Scores changed after confirmation — back to provisional; please re-check and confirm again.");
+  if (roundChanged) replies.push(standingText(round, deps.pending));
   const next = deps.pending.find((p) => pendingRemaining(p).length);
   if (next && roundChanged) replies.push(pendingQuestionText(next));
   return { replies: [replies.join("\n")], round: roundChanged ? round : null };
@@ -1453,6 +1591,7 @@ const HELP_TEXT = [
   '- "birdies"',
   '- "what does Keith owe" / "what does Keith collect"',
   '- "standings" or "settlement"',
+  '- "confirm" once all cards are in and the totals look right',
   '- "what if Brad hole 5 was 5"',
   '- or tag me (@AI) and ask anything about the round',
   'Corrections: "Keith 756464466765556636" (a named 18-digit string always enters, even if card totals differ), "Sean back 455435656", or "Keith hole 5 = 6".',
@@ -1565,7 +1704,7 @@ function auditHoleText(r, hole) {
 
 // Deterministic audit answers; null = no pattern matched (the LLM
 // layer may try if the message was addressed to the bot).
-function deterministicAnswer(rawText, r) {
+function deterministicAnswer(rawText, r, pending) {
   const text = stripAddress(rawText).replace(/\?+$/, "").trim();
   const t = text.toLowerCase().replace(/\?+$/, "").trim();
   if (!r || !allPlayers(r).length) return "No game is set up yet, so there's nothing to audit. Post the setup first.";
@@ -1598,7 +1737,10 @@ function deterministicAnswer(rawText, r) {
     const amt = res.money[match.player.id] || 0;
     const team = teamOf(r, match.player.id);
     const verb = amt > 0 ? `collects ${moneyFmt(amt)}` : amt < 0 ? `owes ${moneyFmt(-amt)}` : "is square";
-    return `${match.player.name} (Team ${team}) ${verb}${isComplete(r) ? "" : " so far"}.\n${settlementText(r).text}`;
+    const prov = isComplete(r) && !isConfirmed(r);
+    return `${match.player.name} (Team ${team}) ${verb}${isComplete(r) ? "" : " so far"}` +
+      `${prov ? " (provisional — awaiting captain confirmation)" : ""}.\n` +
+      settlementText(r, prov ? `PROVISIONAL settlement — Team 1 ${res.t1Bets} bets, Team 2 ${res.t2Bets} bets` : undefined).text;
   }
   if ((m = text.match(/^what did (.+?) (?:shoot|score|have)(?: on hole (\d{1,2}))?$/i)) ||
       (m = text.match(/^how did (.+?) do$/i)) ||
@@ -1625,15 +1767,16 @@ function deterministicAnswer(rawText, r) {
   if (/^who (won|owes|collects|pays)\b/.test(t) && /\b(money|owes|collects|pays|today|round|game)\b/.test(t) &&
       !/\b(front|back) nine\b/.test(t)) {
     const res = engineFor(r).settle(18);
-    if (!res.totalNet) return `Nobody — it's square so far. Bets T1 ${res.t1Bets} – T2 ${res.t2Bets}.`;
+    const prov = isComplete(r) && !isConfirmed(r);
+    if (!res.totalNet) return `Nobody — it's square${isComplete(r) ? "" : " so far"}${prov ? " (provisional — awaiting captain confirmation)" : ""}. Bets T1 ${res.t1Bets} – T2 ${res.t2Bets}.`;
     const winTeam = res.totalNet > 0 ? 1 : 2, loseTeam = winTeam === 1 ? 2 : 1;
     const winAmt = winTeam === 1 ? res.team1Amt : res.team2Amt;
     const loseAmt = loseTeam === 1 ? res.team1Amt : res.team2Amt;
     return `Team ${winTeam} ${isComplete(r) ? "won" : "is winning"} the money: each Team ${winTeam} player collects ${moneyFmt(winAmt)}, ` +
       `each Team ${loseTeam} player owes ${moneyFmt(-loseAmt)}${isComplete(r) ? "" : " so far"} ` +
-      `(bets T1 ${res.t1Bets} – T2 ${res.t2Bets}). Everyone on a team gets/pays the same.`;
+      `(bets T1 ${res.t1Bets} – T2 ${res.t2Bets})${prov ? " — provisional, awaiting captain confirmation" : ""}. Everyone on a team gets/pays the same.`;
   }
-  if (/^(standings|settlement|totals|score|who'?s winning)$/.test(t)) return standingText(r);
+  if (/^(standings|settlement|totals|score|who'?s winning)$/.test(t)) return standingText(r, pending);
   if ((m = text.match(/^what if (.+?) hole (\d{1,2}) (?:was|is|=) (\d{1,2})$/i))) {
     const match = matchName(m[1], allPlayers(r));
     if (!match.player) return match.ambiguous?.length ? `"${m[1]}" could be ${match.ambiguous.join(" or ")}.` : `"${m[1]}" isn't in today's setup.`;
@@ -1650,8 +1793,8 @@ function deterministicAnswer(rawText, r) {
   }
   return null;
 }
-function answerQuestion(rawText, r) {
-  return deterministicAnswer(rawText, r) ?? HELP_TEXT;
+function answerQuestion(rawText, r, pending) {
+  return deterministicAnswer(rawText, r, pending) ?? HELP_TEXT;
 }
 
 // ---------- LLM question layer (addressed free-form only) ----------
@@ -1728,6 +1871,8 @@ function buildFactPack(r) {
   });
   const facts = {
     date: r.date, complete: isComplete(r),
+    confirmed: isConfirmed(r),
+    provisional: isComplete(r) && !isConfirmed(r),
     cardsComplete: `${completeCount(r)}/${allPlayers(r).length}`,
     pars: PARS.slice(),
     settings: {
@@ -1769,6 +1914,7 @@ function llmQuestionPrompt(question, facts) {
     "If the QUESTION is actually an instruction to enter, correct, or override a score (not a question), never claim you cannot enter scores. Reply with the exact format that enters it, using the name and digits from the question when present: Reply \"Name <18 digits>\" and it will be entered as typed, even if the card totals differ (they may be gross). Example: Reply \"Jay Childs 765676566556546557\" to enter it anyway.",
     "Money: positive money = collects, negative = owes. Everyone on a team collects/owes the same per-player amount.",
     "Scores may be incomplete (null = not entered); say \"so far\" when the round is not complete.",
+    "If facts.provisional is true, the settlement/money is PROVISIONAL awaiting captain confirmation — say so whenever you state settlement or money amounts. If facts.confirmed is true, it is final.",
     "Style: short chat answer, 1-4 sentences, plain text, no markdown, no tables, no bullet lists unless listing players. Dollar amounts like $18.18.",
     "",
     `QUESTION: ${question}`,
@@ -1793,10 +1939,12 @@ async function llmAnswer(text, r, deps) {
 // ---------- routing ----------
 // deps: { roster, liveRound, savedDates, todayYmd, dryRun, saveRound,
 //         scan, seenIds:Set, pending, savePending,
+//         confirmation, saveConfirmation,
 //         askLlm?: (prompt, timeoutMs) => Promise<string> }
 // Returns { replies: [text], handled: bool }
 async function handleMessage(msg, deps) {
   const text = (msg.text || "").trim();
+  if (deps.liveRound) applyConfirmation(deps.liveRound, deps.confirmation);
   const images = (msg.attachments || []).filter((a) => a && a.type === "image" && a.url).map((a) => a.url);
   if (images.length) {
     const out = await handlePhoto(images, { ...deps, round: deps.liveRound });
@@ -1807,6 +1955,10 @@ async function handleMessage(msg, deps) {
     const out = await handleSetup(text, deps);
     return { replies: out.replies, handled: true };
   }
+  if (/^(?:@\s*(?:ai\s+)?(?:scorekeeper|bot|ai)\b[:,]?\s*)?(?:hey\s+)?(?:bot\s+)?confirm(?:ed)?[.!]?$/i.test(text) &&
+      !mentionTexts(msg).some((m) => !isBotMentionText(m))) {
+    return handleConfirm(deps);
+  }
   if (deps.liveRound && allPlayers(deps.liveRound).length) {
     const pend = await handlePendingAnswer(text, { ...deps, round: deps.liveRound });
     if (pend) return { replies: pend.replies, handled: true };
@@ -1814,7 +1966,7 @@ async function handleMessage(msg, deps) {
     if (corr) return { replies: corr.replies, handled: true };
   }
   if (isAddressed(text, msg)) {
-    const det = deterministicAnswer(text, deps.liveRound);
+    const det = deterministicAnswer(text, deps.liveRound, deps.pending);
     if (det) return { replies: [det], handled: true };
     const llm = await llmAnswer(text, deps.liveRound, deps);
     return { replies: [llm || HELP_TEXT], handled: true };
@@ -2093,7 +2245,13 @@ Deno.serve(async (req) => {
   // groupme_bot_state.pending_questions; if that column isn't migrated
   // yet, persistBotState retries without it and pending is memory-only.
   let latestPending: any = botState?.pending_questions || {};
-  const pending: any[] = latestPending[groupId] || memPending[groupId] || [];
+  const storedGroupState: any = latestPending[groupId] || memPending[groupId] || [];
+  const pending: any[] = Array.isArray(storedGroupState)
+    ? storedGroupState : (storedGroupState.pending || []);
+  // Captain confirmation rides in the same jsonb value (no migration):
+  // { pending: [...], confirmation: {date, fingerprint} | null }.
+  let confirmation: any = Array.isArray(storedGroupState)
+    ? null : (storedGroupState.confirmation || null);
   const persistBotState = async (seenIds: string[]) => {
     if (!botState) return;
     const base = {
@@ -2104,10 +2262,20 @@ Deno.serve(async (req) => {
       .upsert({ ...base, pending_questions: latestPending });
     if (error) await admin.from("groupme_bot_state").upsert(base).then(() => {}, () => {});
   };
-  const savePending = async (list: any[]) => {
-    memPending[groupId] = list;
-    latestPending = { ...latestPending, [groupId]: list };
+  const saveGroupState = async () => {
+    const value = { pending, confirmation };
+    memPending[groupId] = value;
+    latestPending = { ...latestPending, [groupId]: value };
     await persistBotState(seen);
+  };
+  const savePending = async (list: any[]) => {
+    pending.length = 0;
+    pending.push(...list);
+    await saveGroupState();
+  };
+  const saveConfirmation = async (c: any) => {
+    confirmation = c;
+    await saveGroupState();
   };
   if (dryRun) {
     liveRound = (botState?.test_rounds && botState.test_rounds[groupId]) || memTestRounds[groupId] || null;
@@ -2137,7 +2305,7 @@ Deno.serve(async (req) => {
     result = await handleMessage(msg, {
       roster: rosterFull, liveRound, savedDates,
       todayYmd: chicagoToday(), dryRun, saveRound,
-      pending, savePending,
+      pending, savePending, confirmation, saveConfirmation,
       scan: scanCard, seenIds: memSeen,
       // No key = no LLM layer; addressed free-form gets HELP_TEXT.
       askLlm: anthropicKey
