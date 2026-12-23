@@ -56,6 +56,8 @@ const ALIASES = {
   kyle: "Kyle Tate",
   nobles: "Mike Nobles",
   jon: "Jon Swanburg",
+  kk: "Kevin Kothari", // confirmed Dec 23, 2026
+  stepp: "Tom Stepp", // added to roster Dec 23, 2026
 };
 
 // A message is a setup candidate only with strong structure, so normal
@@ -91,7 +93,11 @@ function parseSetup(text) {
     (content || "").split(",").map((x) => x.trim()).filter(Boolean)
       .forEach((n) => arr.push(...nameEntries(n)));
   const parseBets = (content) => {
-    (content || "").split(",").map((x) => x.trim()).filter(Boolean).forEach((tok) => {
+    // "1/2-3/4-5/6-7" slash pairs separated by dashes; "1-2, 3-4" comma pairs.
+    const toks = (content || "").includes("/")
+      ? (content || "").split(/[-,]/)
+      : (content || "").split(",");
+    toks.map((x) => x.trim()).filter(Boolean).forEach((tok) => {
       const nums = (tok.match(/\d+/g) || []).map(Number).filter((n) => n >= 1 && n <= 18);
       if (!nums.length) return;
       const idx = [...new Set(nums.map((n) => n - 1))].sort((a, b) => a - b);
@@ -195,10 +201,21 @@ function resolveSetup(parsed, players) {
   if (teamIds.size !== team1.length + team2.length) problems.push("A player appears on both teams (or twice)");
   if (team1.length < 2 || team2.length < 2) problems.push("Each team needs at least 2 players");
 
-  let groups = parsed.groups.map((g, i) => ({
-    id: i + 1, time: "",
-    playerIds: [...new Set(resolveList(g, `Group ${i + 1}`).map((p) => p.id).filter((id) => teamIds.has(id)))],
-  })).filter((g) => g.playerIds.length);
+  let groups = parsed.groups.map((g, i) => {
+    // "(not in the game)" riders (e.g. Gio, Job's son) play along but are
+    // never in the gambling game: skip them, roster or not.
+    const inGame = g.filter((e) => {
+      if (/not in (the )?game/i.test(e.note || "")) {
+        assumptions.push(`${e.name} not in the game (skipped)`);
+        return false;
+      }
+      return true;
+    });
+    return {
+      id: i + 1, time: "",
+      playerIds: [...new Set(resolveList(inGame, `Group ${i + 1}`).map((p) => p.id).filter((id) => teamIds.has(id)))],
+    };
+  }).filter((g) => g.playerIds.length);
   if (groups.length) {
     const grouped = new Set(groups.flatMap((g) => g.playerIds));
     const missing = [...teamIds].filter((id) => !grouped.has(id));
