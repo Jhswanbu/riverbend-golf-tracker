@@ -44,7 +44,10 @@ const sum = (a) => a.reduce((x, y) => x + y, 0);
 
 // --- setup parser (verbatim from proactivity/groupme-bgroup-auto-setup/
 //     setup-parser.mjs, `export` keywords stripped) ---
-const TEE = { w: "White", b: "Blue", c: "Combo", r: "Red" };
+const TEE = { w: "White", white: "White", whites: "White",
+  b: "Blue", blue: "Blue", blues: "Blue",
+  c: "Combo", combo: "Combo", combos: "Combo",
+  r: "Red", red: "Red", reds: "Red" };
 const norm = (s) =>
   (s || "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
 
@@ -68,7 +71,7 @@ function looksLikeSetup(text) {
   const hasBets = /^\s*bets?\b/im.test(text);
   const hasGroups = /^\s*group\s*\d+/im.test(text);
   const hasTeams = /^\s*team\s*[12]\b/im.test(text);
-  const teeLines = (text.match(/[-–—]\s*[wbcr]\b/gim) || []).length;
+  const teeLines = (text.match(/[-–—]\s*(?:w|whites?|b|blues?|c|combos?|r|reds?)\b/gim) || []).length;
   return (hasTeams && (hasBets || hasGroups)) || (teeLines >= 8 && hasBets && hasGroups);
 }
 
@@ -79,7 +82,7 @@ function nameEntries(raw) {
   const paren = s.match(/\(([^)]*)\)\s*$/);
   if (paren) { note = paren[1].trim(); s = s.slice(0, paren.index).trim(); }
   let tee = null;
-  const tm = s.match(/^(.+?)\s*[-–—]\s*([wbcr])$/i);
+  const tm = s.match(/^(.+?)\s*[-–—]\s*(w|whites?|b|blues?|c|combos?|r|reds?)$/i);
   if (tm) { s = tm[1].trim(); tee = TEE[tm[2].toLowerCase()]; }
   return s.split("/").map((n) => ({ name: n.replace(/[.,;]+$/, "").trim(), tee, note }))
     .filter((e) => e.name);
@@ -139,7 +142,7 @@ function parseSetup(text) {
     // Unlabeled captain format: name lines before any header are team
     // blocks, but only lines that look like names (optional tee mark).
     // Anything else ("Play the ball up everywhere") is a note.
-    if (/^[A-Za-z][A-Za-z .'/]*(\s*[-–—]\s*[wbcr])?(\s*\([^)]*\))?$/i.test(line) &&
+    if (/^[A-Za-z][A-Za-z .'/]*(\s*[-–—]\s*(?:w|whites?|b|blues?|c|combos?|r|reds?))?(\s*\([^)]*\))?$/i.test(line) &&
         line.replace(/\([^)]*\)/, "").trim().split(/\s+/).length <= 4) {
       section = "unlabeled";
       push(unlabeledBlock === 2 ? out.team2 : out.team1, line);
@@ -217,6 +220,12 @@ function resolveSetup(parsed, players) {
     };
   }).filter((g) => g.playerIds.length);
   if (groups.length) {
+    const byIdAll = Object.fromEntries([...team1, ...team2].map((p) => [p.id, p.name]));
+    const seenIn = new Map();
+    for (const g of groups) for (const id of g.playerIds) {
+      if (seenIn.has(id)) problems.push(`${byIdAll[id]} is in both Group ${seenIn.get(id)} and Group ${g.id}`);
+      else seenIn.set(id, g.id);
+    }
     const grouped = new Set(groups.flatMap((g) => g.playerIds));
     const missing = [...teamIds].filter((id) => !grouped.has(id));
     if (missing.length) {
