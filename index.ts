@@ -1582,13 +1582,22 @@ async function handlePendingAnswer(text, deps) {
         rest = words.slice(n).join(" ");
       }
     }
-    // Hole-qualified pairs: "hole 5 = 5", "hole 5 was 5 and hole 8 = 6"
+    // Hole-qualified pairs: "hole 5 = 5", "hole 5 was 5 and hole 8 = 6",
+    // and value-first natural phrasing (Dec 26, 2026: "Paul had a 6 on 1
+    // and a 2 on hole 4" fell through to the LLM, which wrongly demanded
+    // the full 18): "had a 6 on 1", "a 2 on hole 4".
     const pairMatches = [...rest.matchAll(/hole\s*(\d{1,2})\s*(?:=|was|is|:)?\s*(\d{1,2})/gi)];
     const stripped = rest.replace(/hole\s*\d{1,2}\s*(?:=|was|is|:)?\s*\d{1,2}/gi, "")
       .replace(/\band\b/gi, "").replace(/[\s,.]/g, "");
+    const valueOnHole = [...rest.matchAll(/(\d{1,2})\s+on\s+(?:hole\s*)?(\d{1,2})/gi)];
+    const strippedValueOnHole = rest
+      .replace(/\d{1,2}\s+on\s+(?:hole\s*)?\d{1,2}/gi, "")
+      .replace(/\b(?:had|has|made|got|a|an|and)\b/gi, "").replace(/[\s,.]/g, "");
     let pairs = null, bareValues = null;
     if (pairMatches.length && !stripped) {
       pairs = pairMatches.map((m) => [Number(m[1]), Number(m[2])]);
+    } else if (valueOnHole.length && !strippedValueOnHole) {
+      pairs = valueOnHole.map((m) => [Number(m[2]), Number(m[1])]);
     } else if (target && /^(\d{1,2})\s*(?:=|:)\s*(\d{1,2})$/.test(rest)) {
       // "Ray Black 17 = 5" — hole number, then value.
       const m = rest.match(/^(\d{1,2})\s*(?:=|:)\s*(\d{1,2})$/);
