@@ -1435,7 +1435,12 @@ async function handlePendingAnswer(text, deps) {
     if (deps.savePending) await deps.savePending(deps.pending);
     return null;
   }
-  const lines = (text || "").split(/\n+/).map((s) => stripAddress(s)).filter(Boolean);
+  // Split multi-answer messages into one answer per segment: newlines,
+  // semicolons, or sentences (Dec 26, 2026: "Paul Hicks 6 and 2. Brent
+  // Whitmire 4. Jay Childs 5 and 5." in one line fell through to the LLM).
+  const lines = (text || "").split(/\n+/)
+    .flatMap((s) => s.split(/;\s*|\.\s+(?=[A-Z@])/))
+    .map((s) => stripAddress(s).replace(/\.\s*$/, "")).filter(Boolean);
   const replies = [];
   const scoresBefore = JSON.stringify(round.scores);
   const wasConfirmed = isConfirmed(round);
